@@ -132,14 +132,17 @@ pub fn io_text(err: &io::Error) -> String {
 /// valid UTF-8 while streaming, which keeps the "garbage playlist is an error" rule without a
 /// buffer. The bytes land in a temporary name and are renamed at the end, so an interrupted
 /// download can never replace a good cached playlist.
-pub fn fetch_to_file(url: &str, path: &Path) -> Result<(), String> {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(TIMEOUT_SECONDS))
-            .timeout_read(Duration::from_secs(PLAYLIST_READ_TIMEOUT_SECONDS))
-            .build()
-    });
+///
+/// A read timeout of None falls back to PLAYLIST_READ_TIMEOUT_SECONDS; the connect timeout is
+/// always TIMEOUT_SECONDS.
+pub fn fetch_to_file(url: &str, path: &Path, read_timeout: Option<Duration>) -> Result<(), String> {
+    // The agent carries the read timeout, so it cannot be shared between calls.
+    let read_timeout =
+        read_timeout.unwrap_or_else(|| Duration::from_secs(PLAYLIST_READ_TIMEOUT_SECONDS));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(TIMEOUT_SECONDS))
+        .timeout_read(read_timeout)
+        .build();
 
     let response = agent.get(url).call().map_err(|err| error_text(&err))?;
     let status = response.status();
@@ -302,7 +305,7 @@ mod tests {
         );
         let root = tempdir().unwrap();
         let target = root.path().join("playlist.m3u");
-        fetch_to_file(&serve_once(body.into_bytes()), &target).unwrap();
+        fetch_to_file(&serve_once(body.into_bytes()), &target, None).unwrap();
         let downloaded = std::fs::read(&target).unwrap();
         assert_eq!(downloaded.len(), size);
         assert!(!target
@@ -315,7 +318,7 @@ mod tests {
         let root = tempdir().unwrap();
         let target = root.path().join("playlist.m3u");
         let url = serve_once(b"#EXTM3U\n#EXTINF:-1 tvg-name=\"Bad \xff\xfe name\"\n".to_vec());
-        let err = fetch_to_file(&url, &target).unwrap_err();
+        let err = fetch_to_file(&url, &target, None).unwrap_err();
         assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
         assert!(!target.exists(), "a rejected playlist must not land");
     }
@@ -324,7 +327,7 @@ mod tests {
     fn a_download_lands_in_a_directory_that_does_not_exist_yet() {
         let root = tempdir().unwrap();
         let target = root.path().join("nested/tmp/playlist.m3u");
-        fetch_to_file(&serve_once(b"#EXTM3U\n".to_vec()), &target).unwrap();
+        fetch_to_file(&serve_once(b"#EXTM3U\n".to_vec()), &target, None).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "#EXTM3U\n");
     }
 

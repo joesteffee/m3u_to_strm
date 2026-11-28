@@ -9,6 +9,7 @@ pub mod emby;
 pub mod fsx;
 pub mod http;
 pub mod log;
+pub mod media_url;
 pub mod naming;
 pub mod paths;
 pub mod playlist;

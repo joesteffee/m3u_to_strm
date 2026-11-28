@@ -9,6 +9,7 @@ use crate::emby::Emby;
 use crate::fsx::Fs;
 use crate::http;
 use crate::log;
+use crate::media_url;
 use crate::naming::{
     extract_content_id, extract_season_episode, parse_movie_name, parse_series_name,
 };
@@ -61,8 +62,11 @@ pub fn download(config: &Config) -> Result<(), String> {
     }
 
     let url = config.m3u_url.as_deref().ok_or("M3U_URL is not set")?;
+    let read_timeout = config
+        .playlist_read_timeout_seconds
+        .map(std::time::Duration::from_secs);
     log::info(format!("⬇️ Downloading playlist from {url} ({reason})"));
-    http::fetch_to_file(url, tmp)?;
+    http::fetch_to_file(url, tmp, read_timeout)?;
     log::info(format!("✅ Saved to {}", tmp.display()));
     Ok(())
 }
@@ -77,7 +81,15 @@ pub fn process(config: &Config, emby: &Emby, fs: &mut Fs) -> Result<(), String> 
     })?;
 
     let rule = config.country_rule();
-    let parsed = playlist::parse(&text, &rule);
+    let mut parsed = playlist::parse(&text, &rule);
+    if let Some(base) = config.media_url_base.as_deref() {
+        for item in parsed.movies.iter_mut().chain(parsed.series.iter_mut()) {
+            item.url = media_url::rewrite_media_url(&item.url, base);
+        }
+        for entry in &mut parsed.live_tv {
+            *entry = media_url::rewrite_live_tv_entry(entry, base);
+        }
+    }
     playlist::log_summary(&parsed, &rule);
 
     if parsed.is_empty() {

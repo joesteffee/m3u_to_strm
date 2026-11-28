@@ -36,6 +36,8 @@ paths, same output layout — the image is a drop-in replacement.
 | `INTERVAL_SECONDS` | Seconds between passes (`0` = run once and exit) | No (default: 0) |
 | `MAX_ITEMS_PER_RUN` | Maximum items (movies + series) per pass; live TV is exempt. `0` = no limit | No (default: 0) |
 | `M3U_CACHE_HOURS` | Hours a downloaded playlist stays valid. Re-downloads when missing, empty or older | No (default: 8) |
+| `MEDIA_URL_BASE` | Base URL advertised in generated media URLs, e.g. `http://iptv-proxy.br:8080`; only the origin (scheme://authority) of each playlist URL is replaced | No |
+| `PLAYLIST_READ_TIMEOUT_SECONDS` | Seconds the playlist download may sit idle before it is abandoned | No (default: 300) |
 | `INCLUDE_COUNTRY_CODES` | Comma-separated 2-letter codes; keep only those live-TV channels (e.g. `US,GB`) | No |
 | `FILTER_COUNTRY_CODES` | Comma-separated 2-letter codes; drop those live-TV channels | No |
 | `LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` or `ERROR` | No (default: INFO) |

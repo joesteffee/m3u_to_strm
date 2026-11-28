@@ -9,6 +9,7 @@ use std::time::Duration;
 use m3u_to_strm::config::Config;
 use m3u_to_strm::emby::Emby;
 use m3u_to_strm::fsx::Fs;
+use m3u_to_strm::http::PLAYLIST_READ_TIMEOUT_SECONDS;
 use m3u_to_strm::{log, runner};
 
 const USAGE: &str = "\
@@ -33,6 +34,8 @@ Environment:
   INTERVAL_SECONDS         Seconds between passes           (default 0)
   MAX_ITEMS_PER_RUN        New items per pass, 0 = no limit (default 0)
   M3U_CACHE_HOURS          Playlist cache lifetime          (default 8)
+  MEDIA_URL_BASE           Origin for generated media URLs  (optional)
+  PLAYLIST_READ_TIMEOUT_SECONDS  Playlist read timeout     (default 300)
   LOG_LEVEL                DEBUG|INFO|WARNING|ERROR         (default INFO)
 ";
 
@@ -144,6 +147,14 @@ fn print_configuration(config: &Config) {
     println!("  INTERVAL_SECONDS     = {}", config.interval_seconds);
     println!("  MAX_ITEMS_PER_RUN    = {}", config.max_items_per_run);
     println!("  M3U_CACHE_HOURS      = {}", config.m3u_cache_hours);
+    println!("  MEDIA_URL_BASE       = {}", shown(&config.media_url_base));
+    println!(
+        "  PLAYLIST_READ_TIMEOUT_SECONDS = {}",
+        match config.playlist_read_timeout_seconds {
+            Some(seconds) => seconds.to_string(),
+            None => format!("{PLAYLIST_READ_TIMEOUT_SECONDS} (default)"),
+        }
+    );
     println!(
         "  EMBY_MOVIES_PATH     = {}",
         shown(&config.emby_movies_path)

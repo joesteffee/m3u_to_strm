@@ -29,6 +29,10 @@ pub struct Config {
     pub emby_movies_path: Option<String>,
     pub emby_series_path: Option<String>,
     pub emby_livetv_path: Option<String>,
+    /// Origin (scheme://authority) advertised in generated media URLs instead of the playlist one.
+    pub media_url_base: Option<String>,
+    /// Per-request read timeout for the playlist download; None keeps the default.
+    pub playlist_read_timeout_seconds: Option<u64>,
     /// Sorted for deterministic log output (Python logged `sorted(set)`).
     pub include_country_codes: BTreeSet<String>,
     pub filter_country_codes: BTreeSet<String>,
@@ -52,6 +56,8 @@ impl Default for Config {
             emby_movies_path: None,
             emby_series_path: None,
             emby_livetv_path: None,
+            media_url_base: None,
+            playlist_read_timeout_seconds: None,
             include_country_codes: BTreeSet::new(),
             filter_country_codes: BTreeSet::new(),
         }
@@ -142,6 +148,34 @@ impl Config {
                 }
             }
         };
+        // A base URL must carry a scheme; everything else is rejected up front.
+        let base_url = |key: &str| -> Result<Option<String>, String> {
+            match text(key) {
+                None => Ok(None),
+                Some(raw) => {
+                    let trimmed = py_trim(&raw);
+                    if !trimmed.contains("://") {
+                        return Err(format!(
+                            "invalid URL for environment variable {key:?}: {raw:?} (expected scheme://authority)"
+                        ));
+                    }
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
+        };
+        // Optional unsigned integer, parsed the way the other numeric variables are.
+        let unsigned = |key: &str| -> Result<Option<u64>, String> {
+            match text(key) {
+                None => Ok(None),
+                Some(raw) => {
+                    let trimmed = py_trim(&raw);
+                    trimmed.parse::<u64>().map(Some).map_err(|_| {
+                        format!("invalid integer for environment variable {key:?}: {raw:?}")
+                    })
+                }
+            }
+        };
+
         // `set(code.strip().upper() for code in value.split(",") if code.strip())`
         let codes = |key: &str| -> BTreeSet<String> {
             get(key)
@@ -172,6 +206,8 @@ impl Config {
             emby_movies_path: text("EMBY_MOVIES_PATH"),
             emby_series_path: text("EMBY_SERIES_PATH"),
             emby_livetv_path: text("EMBY_LIVETV_PATH"),
+            media_url_base: base_url("MEDIA_URL_BASE")?,
+            playlist_read_timeout_seconds: unsigned("PLAYLIST_READ_TIMEOUT_SECONDS")?,
             include_country_codes: codes("INCLUDE_COUNTRY_CODES"),
             filter_country_codes: codes("FILTER_COUNTRY_CODES"),
         })
@@ -238,6 +274,49 @@ mod tests {
         assert!(cfg.include_country_codes.contains("US"));
         assert!(cfg.include_country_codes.contains("GB"));
         assert!(cfg.filter_country_codes.is_empty());
+    }
+
+    #[test]
+    fn media_url_base_is_optional_and_must_have_a_scheme() {
+        assert_eq!(Config::from_lookup(|_| None).unwrap().media_url_base, None);
+        assert_eq!(config_from(&[("MEDIA_URL_BASE", "")]).media_url_base, None);
+        assert_eq!(
+            config_from(&[("MEDIA_URL_BASE", " http://iptv-proxy.br:8080 ")])
+                .media_url_base
+                .as_deref(),
+            Some("http://iptv-proxy.br:8080")
+        );
+        let err = Config::from_lookup(|k| {
+            (k == "MEDIA_URL_BASE").then(|| "iptv-proxy.br:8080".to_string())
+        });
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn playlist_read_timeout_is_optional_and_numeric() {
+        assert_eq!(
+            Config::from_lookup(|_| None)
+                .unwrap()
+                .playlist_read_timeout_seconds,
+            None
+        );
+        assert_eq!(
+            config_from(&[("PLAYLIST_READ_TIMEOUT_SECONDS", "")]).playlist_read_timeout_seconds,
+            None
+        );
+        assert_eq!(
+            config_from(&[("PLAYLIST_READ_TIMEOUT_SECONDS", " 600 ")])
+                .playlist_read_timeout_seconds,
+            Some(600)
+        );
+        let err = Config::from_lookup(|k| {
+            (k == "PLAYLIST_READ_TIMEOUT_SECONDS").then(|| "slow".to_string())
+        });
+        assert!(err.is_err());
+        let err = Config::from_lookup(|k| {
+            (k == "PLAYLIST_READ_TIMEOUT_SECONDS").then(|| "-1".to_string())
+        });
+        assert!(err.is_err());
     }
 
     #[test]
