@@ -36,7 +36,7 @@ paths, same output layout — the image is a drop-in replacement.
 | `INTERVAL_SECONDS` | Seconds between passes (`0` = run once and exit) | No (default: 0) |
 | `MAX_ITEMS_PER_RUN` | Maximum items (movies + series) per pass; live TV is exempt. `0` = no limit | No (default: 0) |
 | `M3U_CACHE_HOURS` | Hours a downloaded playlist stays valid. Re-downloads when missing, empty or older | No (default: 8) |
-| `MEDIA_URL_BASE` | Base URL advertised in generated media URLs, e.g. `http://iptv-proxy.br:8080`; only the origin (scheme://authority) of each playlist URL is replaced | No |
+| `MEDIA_URL_BASE` | Origin advertised in generated media URLs (e.g. `http://iptv-proxy.docker.somewhat.me:8080`); only the origin (scheme, host and port) of each playlist URL is replaced — the path and query are preserved untouched | No |
 | `PLAYLIST_READ_TIMEOUT_SECONDS` | Seconds the playlist download may sit idle before it is abandoned | No (default: 300) |
 | `INCLUDE_COUNTRY_CODES` | Comma-separated 2-letter codes; keep only those live-TV channels (e.g. `US,GB`) | No |
 | `FILTER_COUNTRY_CODES` | Comma-separated 2-letter codes; drop those live-TV channels | No |
@@ -182,6 +182,16 @@ download is never kept, so the next run starts the download again.
    the three mounted directories: `chown -R 99:100 /mnt/user/media/{movies,series,livetv}`.
 3. Start the container and check the log. With `INTERVAL_SECONDS=0` it converts once and exits,
    which suits an external scheduler; with a positive value it stays up and repeats.
+
+**Dynamic container hostname — the one gotcha worth checking when `.strm`/`livetv.m3u` files
+point at an IP or a 12-hex-character container id.** An iptv-proxy behind the `iptv-proxy.br`
+alias generates playlist URLs whose origin is its container name (e.g.
+`http://5789135c4b7e:8080/movie/iptv/password/2182575.mkv`). Recreating the container gets a
+new id, so those URLs rot. Set `MEDIA_URL_BASE` in the template (the default above is the stable
+origin `http://iptv-proxy.docker.somewhat.me:8080`, verified reachable from the LAN; port 80 is
+not served, so keep the explicit `:8080`). Everything else in each URL is preserved verbatim.
+Then recreate the container and spot-check a `.strm` file and `livetv/livetv.m3u` to confirm the
+origin. Run `--explain` to see the resolved `MEDIA_URL_BASE` without touching the network.
 
 ## Command-line options
 

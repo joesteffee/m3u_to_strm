@@ -584,3 +584,46 @@ fn a_missing_url_is_reported_before_any_work() {
     assert_eq!(error, "M3U_URL is not set");
     assert_eq!(harness.library(), BTreeSet::new());
 }
+
+#[test]
+fn media_url_base_rewrites_every_generated_url() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Off);
+    harness.config.media_url_base = Some("http://stable.example:8080".to_string());
+
+    harness.run().expect("first pass");
+
+    assert_eq!(
+        harness.read(MOVIE_STRM),
+        "http://stable.example:8080/movie/111/the-matrix.mkv"
+    );
+    assert_eq!(
+        harness.read(SERIES_STRM),
+        "http://stable.example:8080/series/222/s01e01.mkv"
+    );
+    assert_eq!(
+        harness.read(LIVE_M3U),
+        "#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://stable.example:8080/live/333/cnn.ts"
+    );
+    // The cached download stays the untouched playlist; only generated files are rewritten.
+    assert_eq!(harness.read("playlist.m3u"), PLAYLIST);
+}
+
+#[test]
+fn media_url_base_updates_stale_files_in_place() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Off);
+    harness.run().expect("first pass");
+    assert_eq!(harness.read(MOVIE_STRM), MOVIE_URL);
+
+    harness.config.media_url_base = Some("http://stable.example:8080".to_string());
+    harness.age_playlist(9);
+    harness.run().expect("second pass");
+
+    assert_eq!(
+        harness.read(MOVIE_STRM),
+        "http://stable.example:8080/movie/111/the-matrix.mkv"
+    );
+    assert_eq!(
+        harness.read(LIVE_M3U),
+        "#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://stable.example:8080/live/333/cnn.ts"
+    );
+}
