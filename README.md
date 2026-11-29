@@ -172,6 +172,9 @@ download is never kept, so the next run starts the download again.
              Type="Variable" Display="always" Required="false" Mask="false"/>
      <Config Name="M3U_CACHE_HOURS" Default="8" Mode="rw" Description="Playlist cache lifetime in hours"
              Type="Variable" Display="always" Required="false" Mask="false"/>
+     <Config Name="MEDIA_URL_BASE" Default="http://iptv-proxy.docker.somewhat.me:8080" Mode="http"
+             Description="Stable media URL origin (scheme, hostname, and optional port)"
+             Type="Variable" Display="always" Required="false" Mask="false"/>
    </Container>
    ```
 
