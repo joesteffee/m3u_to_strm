@@ -31,6 +31,7 @@ paths, same output layout — the image is a drop-in replacement.
 | `EMBY_MOVIES_PATH` | Host path Emby uses for movies, if it differs from the container path | No |
 | `EMBY_SERIES_PATH` | Host path Emby uses for series, if it differs from the container path | No |
 | `EMBY_LIVETV_PATH` | Host path Emby uses for live TV, if it differs from the container path | No |
+| `EMBY_NATIVE_PATHS` | Comma-separated Emby folder paths that hold native media (e.g. `/media/Movies,/media/TV Shows`). Titles already there as real files get no STRM stub and an existing stub is removed — see [Skipping titles already in Emby](#skipping-titles-already-in-emby) | No |
 | `REMOVE_FILES` | `true` removes directories left empty | No (default: false) |
 | `REMOVE_ORPHANED` | `true` removes `.strm` files that disappeared from the playlist | No (default: false) |
 | `INTERVAL_SECONDS` | Seconds between passes (`0` = run once and exit) | No (default: 0) |
@@ -45,6 +46,23 @@ paths, same output layout — the image is a drop-in replacement.
 Only the exact string `true` (any case) enables `REMOVE_FILES` and `REMOVE_ORPHANED`.
 `INCLUDE_COUNTRY_CODES` wins over `FILTER_COUNTRY_CODES`. Channel codes are read from a leading
 `XX|` in `tvg-name`; channels without a code are never filtered.
+
+## Skipping titles already in Emby
+
+When `EMBY_NATIVE_PATHS` is set — together with `EMBY_SERVER_URL` and `EMBY_API_KEY` — every pass
+bulk-scans the Emby movie and series libraries once and compares them with the playlist:
+
+- A title Emby already has as a native file (under one of `EMBY_NATIVE_PATHS`) gets no new STRM
+  stub.
+- A title that still has a stub from an earlier pass loses that stub, the folder when it is left
+  empty, and the Emby library entry that pointed at it.
+
+Native media is recognised by path: anything under `EMBY_NATIVE_PATHS` counts as native, anything
+else in the library is treated as one of this converter's own stubs. Matching is by title, plus
+the release year when both sides have one (a native `The Matrix` (1999) does not hide
+`The Matrix (2021)`; a playlist entry without a year matches any native year). Series match at
+show level, so either the whole show is native or none of it is. If the Emby scan fails, the pass
+continues and writes everything as usual.
 
 ## Directory structure
 
@@ -75,6 +93,7 @@ docker run -d \
   -e EMBY_MOVIES_PATH="/mnt/media/movies" \
   -e EMBY_SERIES_PATH="/mnt/media/series" \
   -e EMBY_LIVETV_PATH="/mnt/media/livetv" \
+  -e EMBY_NATIVE_PATHS="/mnt/media/Movies,/mnt/media/TV Shows" \
   -e REMOVE_FILES="true" \
   -e INTERVAL_SECONDS=3600 \
   -v /path/to/movies:/usr/src/app/movies \
@@ -86,7 +105,8 @@ docker run -d \
 
 `EMBY_*_PATH` is only needed when Emby sees the media under different paths than the container
 does. With those three variables set correctly, a changed title is refreshed in place rather than
-by a library-wide scan.
+by a library-wide scan. `EMBY_NATIVE_PATHS` takes the paths as Emby reports them — the same path
+space as `EMBY_*_PATH` — for the folders that hold real media rather than STRM stubs.
 
 To build the image locally instead:
 
@@ -162,6 +182,8 @@ download is never kept, so the next run starts the download again.
              Description="Path Emby sees for series" Type="Variable" Display="always" Required="false" Mask="false"/>
      <Config Name="EMBY_LIVETV_PATH" Default="/mnt/user/media/livetv" Mode="rw"
              Description="Path Emby sees for live TV" Type="Variable" Display="always" Required="false" Mask="false"/>
+     <Config Name="EMBY_NATIVE_PATHS" Default="" Mode="rw"
+             Description="Emby folders of native media, comma-separated (e.g. /media/Movies,/media/TV Shows). Titles already there get no STRM and their stubs are removed" Type="Variable" Display="always" Required="false" Mask="false"/>
      <Config Name="REMOVE_FILES" Default="true" Mode="rw" Description="true removes empty directories"
              Type="Variable" Display="always" Required="false" Mask="false"/>
      <Config Name="REMOVE_ORPHANED" Default="false" Mode="rw" Description="true removes dropped STRM files"
@@ -217,7 +239,8 @@ docker run --rm -e M3U_URL="https://example.com/playlist.m3u" \
 3. Classify by stream URL: `/movie/` is a movie, `/series/` is a series, everything else is live TV.
 4. Write the files. Existing entries are only rewritten when their URL changed, so a repeat pass
    touches almost nothing. When a title has more than one version, files get an id suffix
-   (`Title [123456].strm`) taken from the stream URL.
+   (`Title [123456].strm`) taken from the stream URL. With `EMBY_NATIVE_PATHS`, titles Emby
+   already holds natively are skipped instead and their old stubs removed.
 5. Tell Emby about the changes: new folders get a folder refresh, changed items get an item
    refresh, and — with `REMOVE_ORPHANED` — deleted items are removed from Emby before the file goes.
 6. Remove orphaned `.strm` files, then optionally the directories left empty.
@@ -233,14 +256,15 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-- `src/` holds the binary: `config`, `naming`, `playlist`, `strm`, `emby`, `runner`, plus small
-  `fsx`, `http`, `paths`, `pytext` and `log` modules.
+- `src/` holds the binary: `config`, `naming`, `playlist`, `strm`, `emby`, `dedup`, `runner`, plus
+  small `fsx`, `http`, `paths`, `pytext` and `log` modules.
 - `tests/parity.rs` replays `tests/fixtures/parity.json` — 388 inputs with the outputs recorded
   from the original Python implementation, including every filename-parsing and file-selection
   rule — so the Python contract stays enforceable now that the Python source is gone.
 - `tests/pipeline.rs` runs the real code end to end against a local HTTP server for the playlist
   and a recording mock Emby server, covering classification, id-based filenames, orphan cleanup,
-  `MAX_ITEMS_PER_RUN`, empty-playlist safety and the exact Emby requests made.
+  native-library dedup, `MAX_ITEMS_PER_RUN`, empty-playlist safety and the exact Emby requests
+  made.
 - `.github/workflows/ci.yml` runs format, clippy and tests.
   `.github/workflows/publish-container.yml` builds and pushes multi-arch images to `ghcr.io` on
   every push to `main` (plus `latest`) and on `v*.*.*` tags (semver tags).

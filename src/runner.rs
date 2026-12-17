@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::config::Config;
+use crate::dedup::{self, Dedup};
 use crate::emby::Emby;
 use crate::fsx::Fs;
 use crate::http;
@@ -112,6 +113,10 @@ pub fn process(config: &Config, emby: &Emby, fs: &mut Fs) -> Result<(), String> 
         return Ok(());
     }
 
+    // One bulk Emby scan per pass: titles Emby already holds as native media are skipped
+    // (and any old stub for them removed) instead of being written again.
+    let mut dedup = Dedup::load(config, emby);
+
     let mut processed_movies = BTreeSet::new();
     let mut processed_series = BTreeSet::new();
     let mut items_processed = 0usize;
@@ -129,9 +134,12 @@ pub fn process(config: &Config, emby: &Emby, fs: &mut Fs) -> Result<(), String> 
         emby,
         fs,
         &parsed.movies,
-        &mut items_processed,
-        &mut processed_movies,
-        Category::Movie,
+        &mut Pass {
+            items_processed: &mut items_processed,
+            processed: &mut processed_movies,
+            dedup: dedup.as_mut(),
+            category: Category::Movie,
+        },
     )?;
     report(&movies, "Movies");
     if !movies.new_directories.is_empty() {
@@ -143,9 +151,12 @@ pub fn process(config: &Config, emby: &Emby, fs: &mut Fs) -> Result<(), String> 
         emby,
         fs,
         &parsed.series,
-        &mut items_processed,
-        &mut processed_series,
-        Category::Series,
+        &mut Pass {
+            items_processed: &mut items_processed,
+            processed: &mut processed_series,
+            dedup: dedup.as_mut(),
+            category: Category::Series,
+        },
     )?;
     report(&series, "Series");
     if !series.new_directories.is_empty() {
@@ -216,6 +227,7 @@ struct CategoryReport {
     added: usize,
     updated: usize,
     skipped_by_limit: usize,
+    skipped_in_library: usize,
     new_directories: BTreeSet<PathBuf>,
     limit_reached: bool,
 }
@@ -231,6 +243,12 @@ fn report(report: &CategoryReport, label: &str) {
         log::info(format!(
             "{label}: {} skipped due to processing limit",
             report.skipped_by_limit
+        ));
+    }
+    if report.skipped_in_library > 0 {
+        log::info(format!(
+            "{label}: {} skipped (already in the Emby library)",
+            report.skipped_in_library
         ));
     }
 }
@@ -254,54 +272,88 @@ fn layout(category: Category, item: &Item) -> (PathBuf, String) {
     }
 }
 
+/// State threaded through one category's writing pass.
+struct Pass<'a> {
+    items_processed: &'a mut usize,
+    processed: &'a mut BTreeSet<PathBuf>,
+    dedup: Option<&'a mut Dedup>,
+    category: Category,
+}
+
 fn process_category(
     config: &Config,
     emby: &Emby,
     fs: &mut Fs,
     items: &[Item],
-    items_processed: &mut usize,
-    processed: &mut BTreeSet<PathBuf>,
-    category: Category,
+    pass: &mut Pass<'_>,
 ) -> Result<CategoryReport, String> {
     let mut added = 0usize;
     let mut updated = 0usize;
     let mut handled = 0usize;
     let mut unchanged = 0usize;
+    let mut skipped_in_library = 0usize;
     let mut new_directories = BTreeSet::new();
     let mut limit_reached = false;
     let mut changed_files = Vec::new();
 
     for item in items {
-        let (relative_dir, file_name) = layout(category, item);
-        let directory = match category {
+        let (relative_dir, file_name) = layout(pass.category, item);
+        let directory = match pass.category {
             Category::Movie => config.movies_dir.join(&relative_dir),
             Category::Series => config.series_dir.join(&relative_dir),
         };
         let content_id = extract_content_id(&item.url);
+
+        // A title Emby already has as native media needs no STRM: drop the stub written
+        // earlier (if any) and move on. Series match at show level — the whole show is
+        // native, so every episode of it is skipped.
+        if let Some(dedup) = pass.dedup.as_deref_mut() {
+            let (library, title_dir) = match pass.category {
+                Category::Movie => (dedup::Library::Movies, directory.clone()),
+                Category::Series => (
+                    dedup::Library::Series,
+                    directory
+                        .parent()
+                        .unwrap_or(directory.as_path())
+                        .to_path_buf(),
+                ),
+            };
+            let title = title_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if dedup.matches(library, &title) {
+                skipped_in_library += 1;
+                remove_stub_for_native_title(emby, fs, dedup, library, &title_dir, &title);
+                continue;
+            }
+        }
 
         // Any STRM in the target folder already holding this exact URL means "nothing to do",
         // whichever file it happens to live in.
         let existing = find_file_with_url(fs, &directory, &item.url);
         if let Some(existing) = existing {
             unchanged += 1;
-            processed.insert(existing);
+            pass.processed.insert(existing);
             continue;
         }
 
-        if config.max_items_per_run > 0 && *items_processed >= config.max_items_per_run as usize {
+        if config.max_items_per_run > 0
+            && *pass.items_processed >= config.max_items_per_run as usize
+        {
             limit_reached = true;
             log::warning(format!(
                 "⚠️ Item processing limit reached ({}). Skipping remaining {} {}",
                 config.max_items_per_run,
-                items.len() - handled - unchanged,
-                category.remaining_label()
+                items.len() - handled - unchanged - skipped_in_library,
+                pass.category.remaining_label()
             ));
             break;
         }
 
         let outcome = strm::write(fs, &directory, &file_name, &item.url, content_id.as_deref())?;
-        processed.insert(outcome.path.clone());
-        *items_processed += 1;
+        pass.processed.insert(outcome.path.clone());
+        *pass.items_processed += 1;
         handled += 1;
 
         if outcome.is_new {
@@ -324,10 +376,59 @@ fn process_category(
     Ok(CategoryReport {
         added,
         updated,
-        skipped_by_limit: items.len() - handled - unchanged,
+        skipped_by_limit: items.len() - handled - unchanged - skipped_in_library,
+        skipped_in_library,
         new_directories,
         limit_reached,
     })
+}
+
+/// A title Emby now has as native media: remove the STRM stub this converter wrote for
+/// it earlier, plus the Emby library entry left over from that stub.
+fn remove_stub_for_native_title(
+    emby: &Emby,
+    fs: &mut Fs,
+    dedup: &mut Dedup,
+    library: dedup::Library,
+    title_dir: &Path,
+    title: &str,
+) {
+    let mut removed = 0usize;
+    if fs.exists(title_dir) {
+        for strm in fs.walk_strm(title_dir) {
+            match fs.remove_file(&strm) {
+                Ok(()) => {
+                    removed += 1;
+                    log::debug(format!("🗑 Removed duplicate stub: {}", strm.display()));
+                }
+                Err(error) => log::warning(format!(
+                    "⚠️ Error removing duplicate stub {}: {error}",
+                    strm.display()
+                )),
+            }
+        }
+        // Drop the folder once its last STRM is gone (for series, the empty season
+        // folders are left to the normal empty-directory cleanup).
+        if removed > 0 && fs.entries(title_dir).is_empty() {
+            if let Err(error) = fs.remove_dir_all(title_dir) {
+                log::warning(format!(
+                    "⚠️ Error removing duplicate stub directory {}: {error}",
+                    title_dir.display()
+                ));
+            }
+        }
+    }
+
+    let ids = dedup.take_stub_ids(library, title);
+    if !ids.is_empty() {
+        let deleted = emby.delete_items(&ids);
+        if deleted > 0 {
+            log::info(format!(
+                "✅ Deleted {deleted} duplicate {} stub(s) from the Emby library",
+                library.label()
+            ));
+        }
+    }
 }
 
 fn find_file_with_url(fs: &mut Fs, directory: &Path, url: &str) -> Option<PathBuf> {

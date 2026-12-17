@@ -265,6 +265,23 @@ pub fn extract_country_code(tvg_name: &str) -> Option<&str> {
     }
 }
 
+/// Split a folder name at the first parenthesised year: `(base title, year)`.
+///
+/// Stub folders produced by this converter always end in ` (YYYY)`, while Emby's
+/// `Name` usually has the year stripped already (it lives in `ProductionYear`). A
+/// name without a `(YYYY)` group is returned trimmed with `None`.
+pub fn split_title_year(name: &str) -> (String, Option<i64>) {
+    match YEAR_IN_PARENS().captures(name) {
+        Some(caps) => {
+            let year = group(&caps, 1).parse::<i64>().ok();
+            let whole = caps.get(0).expect("group 0 always exists");
+            let base = format!("{}{}", &name[..whole.start()], &name[whole.end()..]);
+            (crate::pytext::py_trim(&base).to_string(), year)
+        }
+        None => (crate::pytext::py_trim(name).to_string(), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +364,21 @@ mod tests {
         assert_eq!(extract_country_code("A| BEIN"), None);
         assert_eq!(extract_country_code("Regular Channel"), None);
         assert_eq!(extract_country_code("AR"), None);
+    }
+
+    #[test]
+    fn title_and_year_split_at_the_parenthesised_year() {
+        assert_eq!(
+            split_title_year("The Matrix (1999)"),
+            ("The Matrix".to_string(), Some(1999))
+        );
+        assert_eq!(
+            split_title_year("Cherries Wild (2021)"),
+            ("Cherries Wild".to_string(), Some(2021))
+        );
+        assert_eq!(
+            split_title_year("Severance"),
+            ("Severance".to_string(), None)
+        );
     }
 }

@@ -29,6 +29,10 @@ pub struct Config {
     pub emby_movies_path: Option<String>,
     pub emby_series_path: Option<String>,
     pub emby_livetv_path: Option<String>,
+    /// Emby folder paths holding native media (outside the converter's VOD tree).
+    /// When non-empty, titles Emby already has natively get no STRM stub and any
+    /// existing stub for them is removed.
+    pub emby_native_paths: Vec<String>,
     /// Origin (scheme://authority) advertised in generated media URLs instead of the playlist one.
     pub media_url_base: Option<String>,
     /// Per-request read timeout for the playlist download; None keeps the default.
@@ -56,6 +60,7 @@ impl Default for Config {
             emby_movies_path: None,
             emby_series_path: None,
             emby_livetv_path: None,
+            emby_native_paths: Vec::new(),
             media_url_base: None,
             playlist_read_timeout_seconds: None,
             include_country_codes: BTreeSet::new(),
@@ -190,6 +195,21 @@ impl Config {
                 .unwrap_or_default()
         };
 
+        // Comma-separated Emby-native library roots (`/media/Movies,/media/TV Shows`).
+        // Case is preserved: these are filesystem paths.
+        let split_paths = |key: &str| -> Vec<String> {
+            get(key)
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(py_trim)
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
         Ok(Config {
             m3u_url: text("M3U_URL"),
             emby_server_url: text("EMBY_SERVER_URL"),
@@ -206,6 +226,7 @@ impl Config {
             emby_movies_path: text("EMBY_MOVIES_PATH"),
             emby_series_path: text("EMBY_SERIES_PATH"),
             emby_livetv_path: text("EMBY_LIVETV_PATH"),
+            emby_native_paths: split_paths("EMBY_NATIVE_PATHS"),
             media_url_base: base_url("MEDIA_URL_BASE")?,
             playlist_read_timeout_seconds: unsigned("PLAYLIST_READ_TIMEOUT_SECONDS")?,
             include_country_codes: codes("INCLUDE_COUNTRY_CODES"),
@@ -219,6 +240,11 @@ impl Config {
             .as_deref()
             .is_some_and(|u| !u.is_empty())
             && self.emby_api_key.as_deref().is_some_and(|k| !k.is_empty())
+    }
+
+    /// Native-library deduplication runs when Emby is wired up and the native roots are known.
+    pub fn dedup_enabled(&self) -> bool {
+        self.emby_enabled() && !self.emby_native_paths.is_empty()
     }
 }
 
@@ -327,5 +353,24 @@ mod tests {
         );
         assert!(!config_from(&[("EMBY_SERVER_URL", "http://x:8096")]).emby_enabled());
         assert!(!config_from(&[("EMBY_API_KEY", "")]).emby_enabled());
+    }
+
+    #[test]
+    fn native_paths_are_comma_split_and_dedup_needs_emby() {
+        let cfg = config_from(&[
+            ("EMBY_SERVER_URL", "http://x:8096"),
+            ("EMBY_API_KEY", "k"),
+            ("EMBY_NATIVE_PATHS", " /media/Movies , /media/TV Shows ,, "),
+        ]);
+        assert_eq!(
+            cfg.emby_native_paths,
+            vec!["/media/Movies", "/media/TV Shows"]
+        );
+        assert!(cfg.dedup_enabled());
+        assert!(
+            !config_from(&[("EMBY_SERVER_URL", "http://x:8096"), ("EMBY_API_KEY", "k")])
+                .dedup_enabled()
+        );
+        assert!(!config_from(&[("EMBY_NATIVE_PATHS", "/media/Movies")]).dedup_enabled());
     }
 }

@@ -7,7 +7,7 @@
 
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,7 @@ struct Harness {
     server: Server,
     capture: Capture,
     body: Arc<Mutex<String>>,
+    library: Arc<Mutex<HashMap<String, String>>>,
     downloads_broken: Arc<AtomicBool>,
 }
 
@@ -67,9 +68,11 @@ impl Harness {
         let capture = Capture::start();
         let root = tempfile::tempdir().expect("temp dir");
         let broken = Arc::new(AtomicBool::new(false));
+        let library: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
         let handler_body = Arc::clone(&body);
         let handler_broken = Arc::clone(&broken);
+        let handler_library = Arc::clone(&library);
         let server = Server::start(move |request: &Request| -> (u16, String) {
             if request.path().ends_with(".m3u") {
                 if handler_broken.load(Ordering::Relaxed) {
@@ -81,7 +84,20 @@ impl Harness {
                 EmbyMode::Off => (404, String::new()),
                 EmbyMode::Healthy => {
                     if request.path() == "/emby/Items" {
-                        (200, r#"{"Items":[{"Id":"4242"}]}"#.to_string())
+                        // Bulk library scans carry IncludeItemTypes; item lookups do not.
+                        if let Some(item_type) = request.query_param("IncludeItemTypes") {
+                            let body = handler_library
+                                .lock()
+                                .unwrap()
+                                .get(&item_type)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    r#"{"Items":[],"TotalRecordCount":0}"#.to_string()
+                                });
+                            (200, body)
+                        } else {
+                            (200, r#"{"Items":[{"Id":"4242"}]}"#.to_string())
+                        }
                     } else {
                         (204, String::new())
                     }
@@ -111,6 +127,7 @@ impl Harness {
             server,
             capture,
             body,
+            library,
             downloads_broken: broken,
         }
     }
@@ -124,6 +141,14 @@ impl Harness {
     /// Replaces the playlist the server serves on the next download.
     fn set_playlist(&self, playlist: &str) {
         *self.body.lock().unwrap() = playlist.to_string();
+    }
+
+    /// Answers the next bulk library scan for one item type (`Movie`, `Series`).
+    fn set_library(&self, item_type: &str, body: &str) {
+        self.library
+            .lock()
+            .unwrap()
+            .insert(item_type.to_string(), body.to_string());
     }
 
     fn break_downloads(&self) {
@@ -518,10 +543,8 @@ fn emby_is_asked_to_refresh_an_item_whose_url_changed() {
         percent_decode(&lookups[0].query_param("Path").unwrap()),
         "/mnt/media/movies/The Matrix (1999)/The Matrix (1999).strm"
     );
-    assert_eq!(
-        lookups[0].query_param("Recursive").as_deref(),
-        Some("false")
-    );
+    // Emby only honours the Path filter with Recursive=true.
+    assert_eq!(lookups[0].query_param("Recursive").as_deref(), Some("true"));
     assert_eq!(
         harness.requests("POST", "/emby/Items/4242/Refresh").len(),
         1
@@ -626,4 +649,138 @@ fn media_url_base_updates_stale_files_in_place() {
         harness.read(LIVE_M3U),
         "#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://stable.example:8080/live/333/cnn.ts"
     );
+}
+
+#[test]
+fn titles_already_native_in_emby_get_no_strm_and_their_stubs_are_removed() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Healthy);
+    harness.config.emby_native_paths = vec!["/mnt/native".to_string()];
+    harness.set_library(
+        "Movie",
+        r#"{"Items":[
+            {"Id":"native-1","Name":"The Matrix","Path":"/mnt/native/The Matrix (1999)/The Matrix (1999).mkv","ProductionYear":1999},
+            {"Id":"stub-1","Name":"The Matrix","Path":"/mnt/media/movies/The Matrix (1999)/The Matrix (1999).strm"}
+        ],"TotalRecordCount":2}"#,
+    );
+    harness.set_library("Series", r#"{"Items":[],"TotalRecordCount":0}"#);
+    // A stub from an earlier pass, back when the title was not in the native library yet.
+    harness.write(MOVIE_STRM, MOVIE_URL);
+
+    harness.run().expect("pass");
+
+    assert!(!harness.exists(MOVIE_STRM), "the old stub must be removed");
+    assert!(
+        !harness.exists("movies/The Matrix (1999)"),
+        "the stub folder must go too"
+    );
+    assert!(
+        harness.exists(SERIES_STRM),
+        "other titles are still written"
+    );
+    assert!(harness.logged("Movies: 1 skipped (already in the Emby library)"));
+    assert!(harness.logged("Series: 1 added, 0 updated"));
+    assert_eq!(harness.requests("DELETE", "/emby/Items/stub-1").len(), 1);
+    assert!(harness.logged("✅ Deleted 1 duplicate movie stub(s) from the Emby library"));
+    assert_eq!(
+        harness.requests("DELETE", "/emby/Items/native-1").len(),
+        0,
+        "the native library item itself must never be deleted"
+    );
+}
+
+#[test]
+fn a_native_title_with_a_different_year_does_not_hide_the_playlist_item() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Healthy);
+    harness.config.emby_native_paths = vec!["/mnt/native".to_string()];
+    harness.set_library(
+        "Movie",
+        r#"{"Items":[{"Id":"native-1","Name":"The Matrix","Path":"/mnt/native/The Matrix (2005)/The Matrix.mkv","ProductionYear":2005}],"TotalRecordCount":1}"#,
+    );
+    harness.set_library("Series", r#"{"Items":[],"TotalRecordCount":0}"#);
+
+    harness.run().expect("pass");
+
+    assert_eq!(harness.read(MOVIE_STRM), MOVIE_URL);
+    assert!(harness.logged("Movies: 1 added, 0 updated"));
+    assert!(!harness.logged("skipped (already in the Emby library)"));
+}
+
+#[test]
+fn a_series_already_native_in_emby_removes_every_episode_stub() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Healthy);
+    harness.config.emby_native_paths = vec!["/mnt/native".to_string()];
+    harness.set_library("Movie", r#"{"Items":[],"TotalRecordCount":0}"#);
+    harness.set_library(
+        "Series",
+        r#"{"Items":[
+            {"Id":"series-1","Name":"Severance","Path":"/mnt/native/Severance","ProductionYear":2022},
+            {"Id":"stub-2","Name":"Severance","Path":"/mnt/media/series/Severance"}
+        ],"TotalRecordCount":2}"#,
+    );
+    harness.write(SERIES_STRM, "http://example.org/series/222/s01e01.mkv");
+    harness.write(
+        "series/Severance/Season 2/S02E01.strm",
+        "http://example.org/series/222/s02e01.mkv",
+    );
+
+    harness.run().expect("pass");
+
+    assert!(!harness.exists(SERIES_STRM));
+    assert!(!harness.exists("series/Severance/Season 2/S02E01.strm"));
+    assert!(harness.exists(MOVIE_STRM));
+    assert!(harness.logged("Series: 1 skipped (already in the Emby library)"));
+    assert_eq!(harness.requests("DELETE", "/emby/Items/stub-2").len(), 1);
+    assert_eq!(harness.requests("DELETE", "/emby/Items/series-1").len(), 0);
+}
+
+#[test]
+fn a_failed_library_scan_falls_back_to_writing_everything() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Broken);
+    harness.config.emby_native_paths = vec!["/mnt/native".to_string()];
+
+    harness
+        .run()
+        .expect("a failing Emby must not fail the pass");
+
+    assert!(harness.exists(MOVIE_STRM));
+    assert!(harness.exists(SERIES_STRM));
+    assert!(harness.exists(LIVE_M3U));
+    assert!(harness.logged("writing STRM files without deduplication"));
+    assert!(!harness.logged("skipped (already in the Emby library)"));
+}
+
+#[test]
+fn the_library_scan_follows_pages_until_the_reported_total() {
+    let server = Server::start(|request: &Request| -> (u16, String) {
+        match request.query_param("StartIndex").as_deref() {
+            Some("0") => (
+                200,
+                r#"{"Items":[{"Id":"a","Name":"A","Path":"/mnt/native/A","ProductionYear":2001}],"TotalRecordCount":2}"#.to_string(),
+            ),
+            Some("1") => (
+                200,
+                r#"{"Items":[{"Id":"b","Name":"B","Path":"/mnt/native/B","ProductionYear":2002}],"TotalRecordCount":2}"#.to_string(),
+            ),
+            _ => (200, r#"{"Items":[],"TotalRecordCount":0}"#.to_string()),
+        }
+    });
+    let config = Config {
+        emby_server_url: Some(server.url.clone()),
+        emby_api_key: Some("k".to_string()),
+        ..Config::default()
+    };
+    let emby = Emby::new(&config);
+
+    let items = emby.library_items("Movie").expect("scan");
+
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert_eq!(items[0].year, Some(2001));
+    assert_eq!(items[0].name, "A");
+    assert_eq!(items[0].path, "/mnt/native/A");
 }

@@ -13,6 +13,12 @@ use crate::log;
 /// Library refreshes and item deletions are pure network latency, so they run on a few threads.
 pub const NETWORK_WORKERS: usize = 4;
 
+/// Page size for bulk library scans. Emby may cap `Limit`; the scan follows the
+/// reported total, so a smaller cap only costs extra round trips.
+const LIBRARY_PAGE_SIZE: usize = 1000;
+/// Hard stop so a server that misreports its total cannot loop forever.
+const MAX_LIBRARY_PAGES: usize = 200;
+
 /// The three verbs the Emby library API needs.
 #[derive(Copy, Clone, Debug)]
 enum Method {
@@ -27,6 +33,16 @@ pub struct Emby {
     api_key: String,
     agent: ureq::Agent,
     enabled: bool,
+}
+
+/// One entry of a bulk library scan: enough to tell native media from the converter's
+/// own STRM stubs and to match playlist titles against what Emby already has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryItem {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub year: Option<i64>,
 }
 
 impl Emby {
@@ -85,7 +101,9 @@ impl Emby {
         let url = format!(
             "{}/emby/Items?{}",
             self.base_url,
-            http::query_string(&[("Path", &emby_path), ("Recursive", "false")])
+            // Emby only honours the Path filter with Recursive=true (checked against
+            // 4.10.3): with Recursive=false the lookup silently matches nothing.
+            http::query_string(&[("Path", &emby_path), ("Recursive", "true")])
         );
         match self.send(Method::Get, &url) {
             Ok(body) => match parse::first_item_id(&body) {
@@ -253,6 +271,103 @@ impl Emby {
         })
         .into_iter()
         .sum()
+    }
+
+    /// Bulk-scan one library type (`Movie`, `Series`) in pages.
+    ///
+    /// `None` means the scan failed — already logged, and the caller must carry on
+    /// without deduplication. An empty `Vec` means the library really has no items.
+    pub fn library_items(&self, item_type: &str) -> Option<Vec<LibraryItem>> {
+        if !self.enabled {
+            return None;
+        }
+        let mut collected: Vec<LibraryItem> = Vec::new();
+        let mut start = 0usize;
+        let mut page_count = 0usize;
+        loop {
+            page_count += 1;
+            if page_count > MAX_LIBRARY_PAGES {
+                log::warning(format!(
+                    "⚠️ Emby {item_type} library scan stopped after {MAX_LIBRARY_PAGES} pages ({} items)",
+                    collected.len()
+                ));
+                return Some(collected);
+            }
+            let url = format!(
+                "{}/emby/Items?Recursive=true&IncludeItemTypes={item_type}&Fields=Path,ProductionYear&StartIndex={start}&Limit={LIBRARY_PAGE_SIZE}",
+                self.base_url
+            );
+            let body = match self.send(Method::Get, &url) {
+                Ok(body) => body,
+                Err(error) => {
+                    log::warning(format!(
+                        "⚠️ Error fetching the Emby {item_type} library (items from {start}): {error}"
+                    ));
+                    return None;
+                }
+            };
+            let page: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(page) => page,
+                Err(error) => {
+                    log::warning(format!(
+                        "⚠️ Error parsing the Emby {item_type} library response: {error}"
+                    ));
+                    return None;
+                }
+            };
+            let Some(rows) = page.get("Items").and_then(|value| value.as_array()) else {
+                log::warning(format!(
+                    "⚠️ Error parsing the Emby {item_type} library response: no Items array"
+                ));
+                return None;
+            };
+            for row in rows {
+                collected.push(LibraryItem {
+                    id: row
+                        .get("Id")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: row
+                        .get("Name")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    path: row
+                        .get("Path")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    year: row.get("ProductionYear").and_then(|value| value.as_i64()),
+                });
+            }
+            if rows.is_empty() {
+                return Some(collected);
+            }
+            start += rows.len();
+            if let Some(total) = page
+                .get("TotalRecordCount")
+                .and_then(|value| value.as_u64())
+                .map(|total| total as usize)
+            {
+                if collected.len() >= total {
+                    return Some(collected);
+                }
+            } else if rows.len() < LIBRARY_PAGE_SIZE {
+                return Some(collected);
+            }
+        }
+    }
+
+    /// Delete several library items by id in parallel; returns how many Emby accepted.
+    pub fn delete_items(&self, ids: &[String]) -> usize {
+        if !self.enabled || ids.is_empty() {
+            return 0;
+        }
+        run_in_parallel(ids, |id| self.delete_item(id))
+            .into_iter()
+            .filter(|deleted| *deleted)
+            .count()
     }
 
     /// Whether a missing/unreachable server should be retried; used to keep log noise down.

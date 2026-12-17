@@ -5,6 +5,7 @@
 //! layout, no interpreter in the container.
 
 pub mod config;
+pub mod dedup;
 pub mod emby;
 pub mod fsx;
 pub mod http;
