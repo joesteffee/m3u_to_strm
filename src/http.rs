@@ -19,8 +19,9 @@ pub const TIMEOUT_SECONDS: u64 = 10;
 /// timeout at all) could not do.
 ///
 /// The wait covers time to first byte too, and an IPTV backend that regenerates an 80 MB playlist
-/// on demand can be silent for minutes before it answers, so this is generous on purpose.
-pub const PLAYLIST_READ_TIMEOUT_SECONDS: u64 = 300;
+/// on demand can be silent for minutes before it answers. A proxy that paces its provider lookups
+/// takes longer still, and giving up on it early wastes the work, so this is generous on purpose.
+pub const PLAYLIST_READ_TIMEOUT_SECONDS: u64 = 3600;
 
 pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()

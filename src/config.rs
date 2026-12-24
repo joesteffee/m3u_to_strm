@@ -10,6 +10,7 @@ pub const DEFAULT_SERIES_DIR: &str = "/usr/src/app/series";
 pub const DEFAULT_LIVETV_DIR: &str = "/usr/src/app/livetv";
 pub const DEFAULT_TMP_PLAYLIST: &str = "/tmp/playlist.m3u";
 pub const DEFAULT_M3U_CACHE_HOURS: i64 = 8;
+pub const DEFAULT_MAX_ORPHAN_PERCENT: u64 = 5;
 
 /// Everything the run needs. Fields map 1:1 onto the Python module-level globals.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct Config {
     pub tmp_playlist: PathBuf,
     pub remove_files: bool,
     pub remove_orphaned: bool,
+    /// Largest share of a library one pass may remove as orphaned; 100 removes the limit.
+    pub max_orphan_percent: u64,
     pub interval_seconds: i64,
     pub max_items_per_run: i64,
     pub m3u_cache_hours: i64,
@@ -54,6 +57,7 @@ impl Default for Config {
             tmp_playlist: PathBuf::from(DEFAULT_TMP_PLAYLIST),
             remove_files: false,
             remove_orphaned: false,
+            max_orphan_percent: DEFAULT_MAX_ORPHAN_PERCENT,
             interval_seconds: 0,
             max_items_per_run: 0,
             m3u_cache_hours: DEFAULT_M3U_CACHE_HOURS,
@@ -220,6 +224,15 @@ impl Config {
             tmp_playlist: PathBuf::from(DEFAULT_TMP_PLAYLIST),
             remove_files: flag("REMOVE_FILES"),
             remove_orphaned: flag("REMOVE_ORPHANED"),
+            max_orphan_percent: match unsigned("MAX_ORPHAN_PERCENT")? {
+                None => DEFAULT_MAX_ORPHAN_PERCENT,
+                Some(percent) if percent <= 100 => percent,
+                Some(percent) => {
+                    return Err(format!(
+                        "MAX_ORPHAN_PERCENT must be between 0 and 100, got {percent}"
+                    ))
+                }
+            },
             interval_seconds: integer("INTERVAL_SECONDS", 0)?,
             max_items_per_run: integer("MAX_ITEMS_PER_RUN", 0)?,
             m3u_cache_hours: integer("M3U_CACHE_HOURS", DEFAULT_M3U_CACHE_HOURS)?,
@@ -343,6 +356,19 @@ mod tests {
             (k == "PLAYLIST_READ_TIMEOUT_SECONDS").then(|| "-1".to_string())
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn the_orphan_limit_is_a_percentage() {
+        assert_eq!(config_from(&[]).max_orphan_percent, 5);
+        assert_eq!(
+            config_from(&[("MAX_ORPHAN_PERCENT", "100")]).max_orphan_percent,
+            100
+        );
+        for bad in ["101", "-1", "some"] {
+            let err = Config::from_lookup(|k| (k == "MAX_ORPHAN_PERCENT").then(|| bad.to_string()));
+            assert!(err.is_err(), "{bad} must be rejected");
+        }
     }
 
     #[test]

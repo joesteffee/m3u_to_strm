@@ -579,6 +579,34 @@ fn emby_errors_do_not_stop_the_pass() {
 }
 
 #[test]
+fn an_incomplete_playlist_does_not_empty_the_library() {
+    let mut harness = Harness::new(PLAYLIST, EmbyMode::Off);
+    harness.config.remove_orphaned = true;
+    for index in 0..60 {
+        harness.write(
+            &format!("series/Show {index}/Season 1/S01E01.strm"),
+            "http://example.org/series/1/old.mkv",
+        );
+    }
+    harness.write(
+        "movies/Old Movie/Old Movie.strm",
+        "http://example.org/movie/1/old.mkv",
+    );
+
+    harness.run().expect("pass with most series missing");
+    assert!(harness.exists("series/Show 0/Season 1/S01E01.strm"));
+    assert!(harness.exists("series/Show 59/Season 1/S01E01.strm"));
+    assert!(harness.logged("60 of 61 series STRM file(s) are missing"));
+    // The limit is per library: the movie clean-up still happens.
+    assert!(!harness.exists("movies/Old Movie/Old Movie.strm"));
+
+    harness.config.max_orphan_percent = 100;
+    harness.run().expect("pass without a limit");
+    assert!(!harness.exists("series/Show 0/Season 1/S01E01.strm"));
+    assert!(harness.exists(SERIES_STRM));
+}
+
+#[test]
 fn a_failed_download_reports_an_error_and_keeps_the_tree() {
     let harness = Harness::new(PLAYLIST, EmbyMode::Off);
     harness.run().expect("first pass");

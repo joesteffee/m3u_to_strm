@@ -34,11 +34,12 @@ paths, same output layout — the image is a drop-in replacement.
 | `EMBY_NATIVE_PATHS` | Comma-separated Emby folder paths that hold native media (e.g. `/media/Movies,/media/TV Shows`). Titles already there as real files get no STRM stub and an existing stub is removed — see [Skipping titles already in Emby](#skipping-titles-already-in-emby) | No |
 | `REMOVE_FILES` | `true` removes directories left empty | No (default: false) |
 | `REMOVE_ORPHANED` | `true` removes `.strm` files that disappeared from the playlist | No (default: false) |
-| `INTERVAL_SECONDS` | Seconds between passes (`0` = run once and exit) | No (default: 0) |
+| `MAX_ORPHAN_PERCENT` | Skips `REMOVE_ORPHANED` for a library when it would remove more than this share of its `.strm` files (and more than 50), because the playlist is probably incomplete. `100` = no limit | No (default: 5) |
+| `INTERVAL_SECONDS` | Seconds between passes (`0` = run once and exit). After repeated failures the wait doubles, up to 24 hours, until a pass succeeds | No (default: 0) |
 | `MAX_ITEMS_PER_RUN` | Maximum items (movies + series) per pass; live TV is exempt. `0` = no limit | No (default: 0) |
 | `M3U_CACHE_HOURS` | Hours a downloaded playlist stays valid. Re-downloads when missing, empty or older | No (default: 8) |
 | `MEDIA_URL_BASE` | Origin advertised in generated media URLs (e.g. `http://iptv-proxy.docker.somewhat.me:8080`); only the origin (scheme, host and port) of each playlist URL is replaced — the path and query are preserved untouched | No |
-| `PLAYLIST_READ_TIMEOUT_SECONDS` | Seconds the playlist download may sit idle before it is abandoned | No (default: 300) |
+| `PLAYLIST_READ_TIMEOUT_SECONDS` | Seconds the playlist download may sit idle before it is abandoned | No (default: 3600) |
 | `INCLUDE_COUNTRY_CODES` | Comma-separated 2-letter codes; keep only those live-TV channels (e.g. `US,GB`) | No |
 | `FILTER_COUNTRY_CODES` | Comma-separated 2-letter codes; drop those live-TV channels | No |
 | `LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` or `ERROR` | No (default: INFO) |
@@ -135,7 +136,11 @@ unRAID does not use SELinux, so `:z` is not needed there.
 **The playlist looks stale** — it is cached at `/tmp/playlist.m3u` inside the container for
 `M3U_CACHE_HOURS` (default 8) hours. Delete that file, or lower the cache time, to force a download.
 
-**The download never finishes** — it gives up after 10 s to connect or 300 s with no data. A partial
+**Orphaned files are not removed** — a warning mentioning `MAX_ORPHAN_PERCENT` means the playlist
+lost more titles at once than the limit allows. If the provider really dropped them, set it to `100`
+for one pass.
+
+**The download never finishes** — it gives up after 10 s to connect or 3600 s with no data. A partial
 download is never kept, so the next run starts the download again.
 
 ### unRAID
@@ -278,7 +283,7 @@ The behaviour contract is the same, verified by the parity fixtures. Four rough 
 - A file literally named `.strm` counts as a stream file when deciding whether a folder is empty.
 - Downloads and writes are atomic (write to a temporary file, then rename), so an interrupted run
   cannot leave a truncated playlist or `.strm` behind.
-- Playlist downloads have a 300 second timeout; the Python request had none.
+- Playlist downloads have a 3600 second idle timeout; the Python request had none.
 
 Non-UTF-8 playlist bytes are now a hard error instead of being silently decoded as latin-1.
 Emby HTTP calls run on a small thread pool, so log lines for concurrent refreshes may interleave.

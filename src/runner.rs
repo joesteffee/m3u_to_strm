@@ -17,6 +17,29 @@ use crate::naming::{
 use crate::playlist::{self, Item, Playlist};
 use crate::strm;
 
+/// Longest wait between passes while they keep failing.
+pub const MAX_BACKOFF_SECONDS: u64 = 24 * 3600;
+
+/// Removals up to this many files are never held back, so small libraries clean up normally.
+const ORPHANS_ALWAYS_ALLOWED: usize = 50;
+
+/// Seconds to wait before the next pass, after `failures` failed passes in a row.
+///
+/// The first failure waits the normal interval, and each further one doubles it, up to
+/// `MAX_BACKOFF_SECONDS`. The wait is never shorter than the interval itself.
+pub fn next_wait(interval: u64, failures: u32) -> u64 {
+    let factor = 1u64 << failures.saturating_sub(1).min(32);
+    interval
+        .saturating_mul(factor)
+        .min(MAX_BACKOFF_SECONDS.max(interval))
+}
+
+/// Whether so much of a library went missing that the playlist is more likely incomplete.
+fn too_many_orphans(orphans: usize, total: usize, max_percent: u64) -> bool {
+    orphans > ORPHANS_ALWAYS_ALLOWED
+        && orphans as u128 * 100 > total as u128 * u128::from(max_percent)
+}
+
 /// One converter pass: refresh the playlist file, then rebuild the library from it.
 pub fn run_cycle(config: &Config, emby: &Emby, fs: &mut Fs) -> Result<(), String> {
     download(config)?;
@@ -455,11 +478,22 @@ fn cleanup_orphaned(
         return;
     }
 
-    let orphans: Vec<PathBuf> = fs
-        .walk_strm(base)
+    let existing = fs.walk_strm(base);
+    let total = existing.len();
+    let orphans: Vec<PathBuf> = existing
         .into_iter()
         .filter(|path| !processed.contains(path))
         .collect();
+
+    if too_many_orphans(orphans.len(), total, config.max_orphan_percent) {
+        log::warning(format!(
+            "⚠️ {} of {total} {content_type} STRM file(s) are missing from the playlist, more than \
+             MAX_ORPHAN_PERCENT={} allows. The playlist is probably incomplete, so nothing was removed",
+            orphans.len(),
+            config.max_orphan_percent
+        ));
+        return;
+    }
 
     if !orphans.is_empty() {
         log::info(format!(
@@ -542,4 +576,26 @@ pub fn folders_for(playlist: &Playlist) -> HashMap<PathBuf, usize> {
         *counts.entry(dir).or_insert(0) += 1;
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_passes_wait_longer_each_time() {
+        let waits: Vec<u64> = (0..7).map(|failures| next_wait(14400, failures)).collect();
+        assert_eq!(waits, [14400, 14400, 28800, 57600, 86400, 86400, 86400]);
+        assert_eq!(next_wait(14400, u32::MAX), 86400);
+        // An interval over a day is kept, not shortened.
+        assert_eq!(next_wait(200_000, 5), 200_000);
+    }
+
+    #[test]
+    fn only_large_removals_are_held_back() {
+        assert!(!too_many_orphans(50, 50, 5));
+        assert!(!too_many_orphans(51, 1020, 5));
+        assert!(too_many_orphans(52, 1020, 5));
+        assert!(!too_many_orphans(1000, 1000, 100));
+    }
 }
