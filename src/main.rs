@@ -29,8 +29,6 @@ Environment:
   EMBY_MOVIES_PATH         Mount of the movie library
   EMBY_SERIES_PATH         Mount of the series library
   EMBY_LIVETV_PATH         Mount of the live TV library
-  EMBY_NATIVE_PATHS        Emby folders of native media, comma-separated (optional;
-                           titles already there get no STRM, and their stubs are removed)
   REMOVE_FILES             true = delete folders left empty (default false)
   REMOVE_ORPHANED          true = delete STRM files the playlist dropped (default false)
   MAX_ORPHAN_PERCENT       Skip that removal when it would take more than this share
@@ -180,15 +178,6 @@ fn print_configuration(config: &Config) {
         "  EMBY_LIVETV_PATH     = {}",
         shown(&config.emby_livetv_path)
     );
-    println!(
-        "  EMBY_NATIVE_PATHS    = {}",
-        if config.emby_native_paths.is_empty() {
-            "(not set)".to_string()
-        } else {
-            config.emby_native_paths.join(",")
-        }
-    );
-    println!("  Emby dedup           = {}", config.dedup_enabled());
     println!(
         "  country filter       = {} {}",
         config.country_rule().label(),
