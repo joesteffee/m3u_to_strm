@@ -28,11 +28,15 @@ tests/e2e. Copy and adapt its crates instead of rewriting them.
 
 ## What must stay identical
 Environment variables, defaults and validation, CLI flags and exit codes, on-disk layout and
-bytes, log wording, Emby requests, dedup rules, M3U caching, atomic downloads, UTF-8 rejection.
+bytes, log wording, Emby requests, M3U caching, atomic downloads, UTF-8 rejection.
 Include the newest behaviour (commit c0cc4c2): 3600 s idle timeout, backoff doubling to 24 h after
 repeated failures, and MAX_ORPHAN_PERCENT, which stops mass deletion from a partial playlist.
 README.md and `src/main.rs` USAGE describe the contract. Playlists are 80+ MB with about 225,000
 entries: stream downloads to disk and avoid quadratic work (no linear-scan maps).
+
+Owner's change, 2026-12-24: native-library deduplication (src/dedup.rs, EMBY_NATIVE_PATHS, the bulk
+Emby library scan) was removed on `main` and is merged here. Do NOT port it. The Rust tree at the
+merge commit, version 2.2.0, is the specification and the oracle.
 
 ## Known risks: settle these first, with small probes
 1. Directory listing: a quick search found no `read_dir` in Rattle's std (it does have rename,

@@ -4,6 +4,9 @@ STATE: IN PROGRESS
 
 Last updated: 2026-12-24 (session start after compaction)
 
+**Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source, now
+2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
+
 ## Where we are
 
 Resumed from the compacted session. BRIEF.md read in full. No code written yet.
