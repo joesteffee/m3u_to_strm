@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Title/channel-name parsing (naming.rs) with the regex-engine subset it needs,
+# since Rattle's std has no regex crate. Patterns are verbatim copies of the
+# Rust oracle's; the unit tests mirror the oracle's tests and the fixture
+# corpus (tests/fixtures/parity.json) is embedded below as table-driven cases.
+rattle_library(
+    name = "naming",
+    deps = ["@rattle//library/std", "//pytext"],
+)
+
+rattle_test(
+    name = "naming_test",
+    size = "small",
+    crate = ":naming",
+)

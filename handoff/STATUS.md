@@ -2,9 +2,10 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-25 — `pytext` crate added and green (3/3 tests). `policy` 6/6 +
-`media_url` 9/9 + `pytext` 3/3 re-verified green on Tower this session (`bazel test //policy
-//media_url //pytext` → "Executed 3 out of 3 tests: 3 tests pass").
+Last updated: 2026-12-25 — `naming` crate added and green (37/37 tests, including the 192
+generated parity fixture cases). Full suite on Tower: `bazel test //...` → "Executed 4 out of
+4 tests: 4 tests pass" (policy, media_url, pytext, naming); `bazel run //probe:probe` →
+ALL PASS.
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -12,11 +13,13 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Three production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Four production crates are green on Tower: **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
 proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
-tests mirroring `src/media_url.rs`), and **`pytext`** (Python-compatible `py_trim`,
-`py_split_lines`, `contains_ignore_ascii_case`, three unit tests mirroring `src/pytext.rs`).
+tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
+`py_split_lines`, `contains_ignore_ascii_case`, three unit tests mirroring `src/pytext.rs`),
+and **`naming`** (the six naming functions from `src/naming.rs` + a hand-rolled regex-engine
+subset, 37 tests including 192 generated parity fixture cases).
 This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
@@ -61,6 +64,25 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   dead `strip_prefix` wrapper is intentionally omitted (nothing in `src/` calls it). No
   `#[total]` yet — its termination / no-OOB obligation folds into the playlist-parser proof
   (see "AnTT proofs required" #4).
+- **`naming` crate complete and green** (`rattle/naming/`, 2026-12-25): port of the six naming
+  functions pinned by `tests/fixtures/parity.json` — `safe_filename`, `parse_movie_name`,
+  `parse_series_name`, `extract_season_episode`, `extract_content_id`, `extract_country_code`
+  (`should_filter_channel` and `convert_to_emby_path` belong to later crates; the generator
+  skips their 184+12 cases). Rattle's std has no regex crate, so the engine subset is
+  hand-rolled in-crate: single-pass compiler + backtracking VM with leftmost-first /
+  lazy-quantifier semantics (what CPython `re` and the `regex` crate share) — literals, `.`,
+  `^`, `$`, classes (`[...]`, `[^...]`, ranges, `\d`, `\s`), groups / non-capturing groups /
+  alternation, `* + ? {n} {n,} {n,m}` greedy and lazy, and `(?i)` (ASCII fold; the oracle's
+  patterns only rely on ASCII). All **18** oracle patterns are extracted verbatim from
+  `src/naming.rs` by `tools/gen_parity.py` (whole-file regex extractor handling both
+  single-line and multi-line `static_re!` forms; re-run after any edit to the oracle or the
+  fixture corpus — verified idempotent, byte-identical output). The 192 naming fixture cases
+  are embedded as generated table-driven asserts. 37 tests green: 10 hand-written engine
+  tests, 18 compile-coverage tests (one per oracle pattern), 3 class/escape/anchor regression
+  tests, 6 generated parity tests. Two engine bugs found and fixed during the port are now
+  pinned by tests: a `Class` VM instruction that never consumed its character (unanchored
+  matches silently degenerated to empty matches) and a class-range parser off-by-one that
+  dropped `a-b` ranges (`[A-Z]` parsed as three literal chars).
 - **`rattle/` committed** to the local `rattle` branch (8e830ce): policy, media_url, probe,
   smoke, and the Bazel/MODULE build config. Public-repo scan clean (no hostnames / credentials;
   only a dummy `?token=x` on reserved `*.example` test domains and `127.0.0.1` loopback in the
@@ -85,13 +107,26 @@ Nothing was lost, but `rattle/` had never been committed.
    tests still pass. The lower bound is PROVED, not merely tested. Doc comment and the
    UNPROVED entries below are updated.
 
+## Resume note (2026-12-25, late)
+
+`naming` is complete and green (37/37) and committed; the Tower build copy is in sync with the
+local `rattle/` tree. Next in order: **playlist** (item 2 below). Lessons from the naming port
+that apply to playlist: build incrementally and run `bazel test` after each part; keep tool
+output narrow (long outputs get pruned); use one small `#[test]` isolation probe per pattern
+or feature so a panic names the culprit; Rattle API quirks found so far — `panic!` args are
+format strings (`{}` is a specifier), `Inst`-style enum `Save` takes `usize`, `str` methods
+like `eq_ignore_ascii_case` take `&char` (not by value like std), bare `-> &str` returns need
+`&'static str`.
+
 ## Next (in order)
 
-1. **naming (sanitize)** — 16 Python-derived regexes have no Rattle regex equivalent; hand-roll
-   as char loops. Acceptance oracle: tests/fixtures/parity.json (388 recorded cases; the naming
-   group is ~192: safe_filename, parse_movie_name, parse_series_name, extract_season_episode,
-   extract_country_code, should_filter_channel, extract_content_id, convert_to_emby_path).
-   AnTT proof required: sanitized name has no '/' and no NUL, and is never "" / "." / "..".
+1. ~~naming (sanitize)~~ — DONE and green (37/37, 2026-12-25); see "Done" above. Two
+   corrections to this item's old text: the oracle has **18** regexes, not 16 (settled
+   mechanically from `src/naming.rs`); and the naming group in parity.json is the 192 cases of
+   the six ported functions — `should_filter_channel` (184) and `convert_to_emby_path` (12)
+   move with their own later crates. The AnTT obligation is scoped honestly below (the tactics
+   cannot reach string/char-class reasoning, and the oracle itself does not satisfy the
+   "never \"\" / \".\" / \"..\"" clause).
 2. **playlist (M3U parse)** — only 2 simple regexes (tvg-name="...", group-title="..."),
    hand-writable as key="value" extraction. Termination / no-OOB proof via `#[total]`.
 3. ~~pytext~~ — DONE and green (3/3, 2026-12-25). `py_trim` / `py_split_lines` /
@@ -114,7 +149,15 @@ Nothing was lost, but `rattle/` had never been committed.
 
 - next_wait never < interval and never > max(interval, 86400) → BOTH PROVED (grind, session 6).
 - orphan guard never permits removal above limit (beyond the 50-file allowance) → PROVED (auto).
-- sanitized name: no '/', no NUL, never "" or "." or ".."  → NOT YET (naming crate).
+- sanitized name: no '/', no NUL, never "" or "." or ".."  → SCOPED HONESTLY, not an AnTT
+  target (naming crate, 2026-12-25). The port is string/char-class reasoning over `Vec<char>`
+  the tactics cannot reach (same scoping as `media_url`), and the oracle itself does not meet
+  the clause as written: `parity.json` pins `safe_filename("..") == ".."` and
+  `safe_filename("") == ""`, and the invalid-char class `[\\/:\"*?<>|#]+` does not remove NUL.
+  Fidelity to the oracle wins over the BRIEF wording; per the "keep the test, list it as
+  unproved" rule the tests stay (generated parity cases + engine tests pin the actual oracle
+  behaviour, including the `..` passthrough) and this entry records the clause as
+  unproved / unachievable without breaking parity.
 - parser + UTF-8 checker terminate, no out-of-bounds indexing  → NOT YET. Scoped precisely:
   "the parser" is `playlist::parse` (src/playlist.rs:47, the M3U entry parser) and "the UTF-8
   checker" is `Utf8Stream` (src/http.rs:213-258, the incremental download validator behind the
@@ -138,9 +181,12 @@ List unproved items here honestly. IO code is not proved.
   `Lemmas/Numbers/Elementary/Powers.antt` holds real-power lemmas only. The restructure
   sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
-- policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass
-  (`bazel test //policy:policy_test //media_url:media_url_test //pytext:pytext_test`, re-run this
-  session — "Executed 3 out of 3 tests: 3 tests pass"; see Test commands).
+- policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
+  naming unit tests: 37/37 pass (`bazel test //...` → "Executed 4 out of 4 tests: 4 tests
+  pass", re-run this session; see Test commands).
+- naming: TESTED, not proved — scoping decision recorded under "AnTT proofs required" above
+  (string/char-class reasoning is out of AnTT's reach; the oracle pins the behaviour through
+  the 192 generated parity cases plus 31 hand-written engine/coverage/regression tests).
 - Port-specific proofs (sanitize, parser/UTF-8 termination): NOT YET WRITTEN. pytext is tested
   but not yet `#[total]`; its termination / no-OOB obligation is carried by the playlist-parser
   proof (py_split_lines is that parser's line source). Sibling DESIGN.md:307 warns "Library
@@ -160,14 +206,17 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy media_url pytext | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
-- `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
-  PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //policy:policy_test
-  //media_url:media_url_test //pytext:pytext_test --test_output=errors
-  --nocache_test_results 2>&1 | tail -40"'`
-  → `//media_url:media_url_test PASSED`, `//policy:policy_test PASSED`, `//pytext:pytext_test
-  PASSED`, "Executed 3 out of 3 tests: 3 tests pass." With `--test_output=all` it also prints
-  `ok <crate>::<test>` per test (`6 passed` policy, `9 passed` media_url, `3 passed` pytext); the
-  theorem step re-proves the next_wait bounds and the orphan guard. (pytext built clean in ~48 s
-  cold including its theorem check; ~2 s cached for all three.)
+- Sync: `cd rattle && tar czf - policy media_url pytext naming | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
+  PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
+  2>&1 | tail -6"'`
+  → "Executed 4 out of 4 tests: 4 tests pass" (policy 6, media_url 9, pytext 3, naming 37).
+  With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
+  re-proves the next_wait bounds and the orphan guard. naming's per-test log: locate with
+  `find /root/.cache/bazel -name test.log -path *naming* | head -1` (the hash path changes
+  between workspace resets; hardcoded paths go stale).
+- Naming generator (re-run after editing `src/naming.rs` or `tests/fixtures/parity.json`):
+  `python3 rattle/naming/tools/gen_parity.py` — extracts all 18 patterns verbatim and all 192
+  naming fixture cases into the two marker-delimited generated sections of
+  `rattle/naming/src/lib.rt`; idempotent (verified byte-identical re-run).
 - `bazel run //probe:probe` → "ALL PASS".

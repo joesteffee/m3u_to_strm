@@ -1,0 +1,1862 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Title/channel-name parsing — ported from `src/naming.rs` (Rust oracle, v2.2.0).
+//!
+//! Rattle's std has no regex crate, so this file carries the minimal regex-engine
+//! subset the oracle needs, hand-rolled as a single-pass compiler + backtracking VM:
+//!
+//! - literals, `.`, `^`, `$`, character classes (`[...]`, `[^...]`, ranges, `\d`, `\s`),
+//!   groups `(...)` / non-capturing `(?:...)`, alternation `|`,
+//!   quantifiers `* + ? {n} {n,} {n,m}` with greedy and lazy (`?`) forms, inline `(?i)`.
+//! - Semantics match the `regex` crate's leftmost-first, lazy-quantifier behaviour,
+//!   which is what CPython's `re` shares (pinned by `tests/python_parity.py`).
+//! - Known scoping: `(?i)` folds ASCII only (the regex crate folds Unicode); the
+//!   patterns below only rely on ASCII folding. A quantified capturing group reuses
+//!   the same capture slots on every repetition (last iteration wins), as the regex
+//!   crate does. No look-around, no back-references, no `\w` (unused by the oracle).
+//!
+//! Patterns are verbatim copies of the Rust oracle's (extracted mechanically by
+//! `tools/gen_parity.py` from `src/naming.rs`). Do not "simplify" them: their exact
+//! behaviour is pinned by `tests/python_parity.py`/`tests/python_parity.rs` and by
+//! the generated fixture cases below (tests/fixtures/parity.json).
+//!
+//! This is not one of the BRIEF's required AnTT proof targets: the port is string
+//! and char-class reasoning (regex matching over `Vec<char>`), which the tactics
+//! cannot reach, so no function carries `#[total]` — same scoping as the
+//! `media_url` crate. Correctness is pinned instead by the generated parity
+//! fixture cases (the same corpus `tests/python_parity.rs` runs) plus the
+//! hand-written engine tests below. One obligation from the BRIEF is scoped
+//! honestly in `handoff/STATUS.md`: `safe_filename("..")` returns `".."`, because
+//! `tests/fixtures/parity.json` pins that exact output and the oracle wins.
+
+use pytext::py_trim;
+
+// ===========================================================================
+// Regex engine subset
+// ===========================================================================
+
+enum ClassItem {
+    Ch(char),
+    Range(char, char),
+    D,
+    S,
+}
+
+enum Inst {
+    Ch(char),
+    Any,
+    Class { ci: usize },
+    Split { a: usize, b: usize },
+    Jmp(usize),
+    Save(usize),
+    AssertStart,
+    AssertEnd,
+    Match,
+}
+
+struct ClassDef {
+    negated: bool,
+    items: std::vec::Vec<ClassItem>,
+}
+
+struct Program {
+    insts: std::vec::Vec<Inst>,
+    classes: std::vec::Vec<ClassDef>,
+    ng: usize,
+    ic: bool,
+}
+
+struct ReMatch {
+    start: usize,
+    end: usize,
+    caps: std::vec::Vec<i64>,
+}
+
+struct Frame {
+    pc: usize,
+    pos: usize,
+    caps: std::vec::Vec<i64>,
+}
+
+fn peek(cs: &std::vec::Vec<char>, pos: usize) -> Option<char> {
+    if pos < cs.len() {
+        Some(cs[pos])
+    } else {
+        None
+    }
+}
+
+fn peek_is(cs: &std::vec::Vec<char>, pos: usize, target: char) -> bool {
+    if pos < cs.len() {
+        cs[pos] == target
+    } else {
+        false
+    }
+}
+
+// --- parser: single pass, emits instructions directly ---------------------
+
+fn p_alt(cs: &std::vec::Vec<char>, pos: &mut usize, b: &mut Program) {
+    let split_pc = b.insts.len();
+    b.insts.push(Inst::Jmp(0));
+    let first_start = split_pc + 1;
+    p_concat(cs, pos, b);
+    let jmp_pc = b.insts.len();
+    b.insts.push(Inst::Jmp(0));
+    let rest_start = jmp_pc + 1;
+    if peek_is(cs, *pos, '|') {
+        b.insts[split_pc] = Inst::Split { a: first_start, b: rest_start };
+        *pos += 1;
+        p_alt(cs, pos, b);
+    } else {
+        // Single branch: no escape hatch — fall straight into the body.
+        b.insts[split_pc] = Inst::Jmp(first_start);
+    }
+    let end = b.insts.len();
+    b.insts[jmp_pc] = Inst::Jmp(end);
+}
+
+fn p_concat(cs: &std::vec::Vec<char>, pos: &mut usize, b: &mut Program) {
+    loop {
+        let stop = match peek(cs, *pos) {
+            None => true,
+            Some(ch) => ch == '|' || ch == ')',
+        };
+        if stop {
+            break;
+        }
+        p_quantified(cs, pos, b);
+    }
+}
+
+fn p_optional_copies(
+    cs: &std::vec::Vec<char>,
+    pos: &mut usize,
+    b: &mut Program,
+    atom_char_start: usize,
+    saved_ng: usize,
+    count: usize,
+    greedy: bool,
+) {
+    let mut i = 0usize;
+    while i < count {
+        let sp = b.insts.len();
+        b.insts.push(Inst::Split { a: 0, b: 0 });
+        let cstart = sp + 1;
+        *pos = atom_char_start;
+        b.ng = saved_ng;
+        p_atom(cs, pos, b);
+        let after = b.insts.len();
+        if greedy {
+            b.insts[sp] = Inst::Split { a: cstart, b: after };
+        } else {
+            b.insts[sp] = Inst::Split { a: after, b: cstart };
+        }
+        i += 1;
+    }
+}
+
+fn p_quantified(cs: &std::vec::Vec<char>, pos: &mut usize, b: &mut Program) {
+    let slot = b.insts.len();
+    b.insts.push(Inst::Jmp(0));
+    let saved_ng = b.ng;
+    let atom_char_start = *pos;
+    let body_start = slot + 1;
+    p_atom(cs, pos, b);
+    let is_star = peek_is(cs, *pos, '*');
+    let is_plus = peek_is(cs, *pos, '+');
+    let is_opt = peek_is(cs, *pos, '?');
+    let is_bounds = peek_is(cs, *pos, '{');
+    if !is_star && !is_plus && !is_opt && !is_bounds {
+        b.insts[slot] = Inst::Jmp(body_start);
+        return;
+    }
+    let mut min = 0usize;
+    let mut has_max = false;
+    let mut max_v = 0usize;
+    if is_star {
+        *pos += 1;
+    } else if is_plus {
+        *pos += 1;
+        min = 1;
+    } else if is_opt {
+        *pos += 1;
+        has_max = true;
+        max_v = 1;
+    } else {
+        p_bounds(cs, pos, &mut min, &mut has_max, &mut max_v);
+    }
+    let mut greedy = true;
+    if peek_is(cs, *pos, '?') {
+        *pos += 1;
+        greedy = false;
+    }
+    // Remember where the quantifier text ends: the required/optional re-parse
+    // loops below rewind *pos to atom_char_start, and that rewind must not
+    // leak into the caller (else the "{n,m}" text gets re-parsed as atoms).
+    let after_quant = *pos;
+    if has_max && max_v < min {
+        panic!("bad pattern: reversed brace bounds");
+    }
+    if !has_max {
+        if min == 0 {
+            // Pure star: [slot=Split(body,l2)][body][Jmp(slot)]
+            b.insts.push(Inst::Jmp(slot));
+            let l2 = b.insts.len();
+            if greedy {
+                b.insts[slot] = Inst::Split { a: body_start, b: l2 };
+            } else {
+                b.insts[slot] = Inst::Split { a: l2, b: body_start };
+            }
+        } else {
+            // Plus / {n,}: [slot=Jmp(body)][body][(n-1 required copies)][Split(body,l2)]
+            b.insts[slot] = Inst::Jmp(body_start);
+            let mut c = 1usize;
+            while c < min {
+                *pos = atom_char_start;
+                b.ng = saved_ng;
+                p_atom(cs, pos, b);
+                c += 1;
+            }
+            let l1 = b.insts.len();
+            b.insts.push(Inst::Split { a: 0, b: 0 });
+            let l2 = l1 + 1;
+            if greedy {
+                b.insts[l1] = Inst::Split { a: body_start, b: l2 };
+            } else {
+                b.insts[l1] = Inst::Split { a: l2, b: body_start };
+            }
+        }
+    } else if min == 0 {
+        // {0,m}: the first emission is optional copy 1, wrapped by the slot.
+        let after1 = b.insts.len();
+        if greedy {
+            b.insts[slot] = Inst::Split { a: body_start, b: after1 };
+        } else {
+            b.insts[slot] = Inst::Split { a: after1, b: body_start };
+        }
+        p_optional_copies(cs, pos, b, atom_char_start, saved_ng, max_v - 1, greedy);
+    } else {
+        // {n} / {n,m}: slot falls through; (min-1) required re-parses, then
+        // (max-min) optional copies.
+        b.insts[slot] = Inst::Jmp(body_start);
+        let mut c = 1usize;
+        while c < min {
+            *pos = atom_char_start;
+            b.ng = saved_ng;
+            p_atom(cs, pos, b);
+            c += 1;
+        }
+        p_optional_copies(cs, pos, b, atom_char_start, saved_ng, max_v - min, greedy);
+    }
+    *pos = after_quant;
+}
+
+fn p_bounds(
+    cs: &std::vec::Vec<char>,
+    pos: &mut usize,
+    min: &mut usize,
+    has_max: &mut bool,
+    max_v: &mut usize,
+) {
+    *pos += 1; // '{'
+    let mut min_u: u32 = 0;
+    let mut any_min = false;
+    loop {
+        let mut dv = 0u32;
+        let mut is_d = false;
+        match peek(cs, *pos) {
+            Some(c) => {
+                if c >= '0' && c <= '9' {
+                    is_d = true;
+                    dv = (c as u32) - 48;
+                }
+            }
+            None => {}
+        }
+        if !is_d {
+            break;
+        }
+        min_u = min_u * 10 + dv;
+        any_min = true;
+        *pos += 1;
+    }
+    let mut max_u: u32 = 0;
+    let mut any_max = false;
+    if peek_is(cs, *pos, ',') {
+        *pos += 1;
+        loop {
+            let mut dv = 0u32;
+            let mut is_d = false;
+            match peek(cs, *pos) {
+                Some(c) => {
+                    if c >= '0' && c <= '9' {
+                        is_d = true;
+                        dv = (c as u32) - 48;
+                    }
+                }
+                None => {}
+            }
+            if !is_d {
+                break;
+            }
+            max_u = max_u * 10 + dv;
+            any_max = true;
+            *pos += 1;
+        }
+    }
+    if !peek_is(cs, *pos, '}') {
+        panic!("bad pattern: expected closing brace");
+    }
+    *pos += 1;
+    if !any_min {
+        panic!("bad pattern: brace quantifier needs a lower bound");
+    }
+    *min = min_u as usize;
+    if any_max {
+        *has_max = true;
+        *max_v = max_u as usize;
+    }
+}
+
+fn push_simple_class(b: &mut Program, negated: bool, item: ClassItem) {
+    let ci = b.classes.len();
+    let mut items: std::vec::Vec<ClassItem> = std::vec![];
+    items.push(item);
+    b.classes.push(ClassDef { negated: negated, items: items });
+    b.insts.push(Inst::Class { ci: ci });
+}
+
+fn p_atom(cs: &std::vec::Vec<char>, pos: &mut usize, b: &mut Program) {
+    let c = match peek(cs, *pos) {
+        Some(x) => {
+            *pos += 1;
+            x
+        }
+        None => {
+            panic!("bad pattern: unexpected end");
+        }
+    };
+    if c == '(' {
+        if peek_is(cs, *pos, '?') {
+            *pos += 1;
+            if peek_is(cs, *pos, ':') {
+                *pos += 1;
+                p_alt(cs, pos, b);
+                if !peek_is(cs, *pos, ')') {
+                    panic!("bad pattern: expected )");
+                }
+                *pos += 1;
+                return;
+            }
+            panic!("bad pattern: unsupported group flags");
+        }
+        b.ng += 1;
+        let slot = b.ng - 1;
+        b.insts.push(Inst::Save(slot * 2));
+        p_alt(cs, pos, b);
+        if !peek_is(cs, *pos, ')') {
+            panic!("bad pattern: expected )");
+        }
+        *pos += 1;
+        b.insts.push(Inst::Save(slot * 2 + 1));
+        return;
+    }
+    if c == '[' {
+        p_class(cs, pos, b);
+        return;
+    }
+    if c == '.' {
+        b.insts.push(Inst::Any);
+        return;
+    }
+    if c == '^' {
+        b.insts.push(Inst::AssertStart);
+        return;
+    }
+    if c == '$' {
+        b.insts.push(Inst::AssertEnd);
+        return;
+    }
+    if c == '\\' {
+        let e = match peek(cs, *pos) {
+            Some(x) => {
+                *pos += 1;
+                x
+            }
+            None => {
+                panic!("bad pattern: trailing escape");
+            }
+        };
+        if e == 'd' {
+            push_simple_class(b, false, ClassItem::D);
+            return;
+        }
+        if e == 's' {
+            push_simple_class(b, false, ClassItem::S);
+            return;
+        }
+        b.insts.push(Inst::Ch(e));
+        return;
+    }
+    if c == '*' || c == '+' || c == '?' || c == ')' || c == '|' || c == '{' || c == '}' {
+        panic!("bad pattern: unexpected operator");
+    }
+    b.insts.push(Inst::Ch(c));
+}
+
+fn p_class(cs: &std::vec::Vec<char>, pos: &mut usize, b: &mut Program) {
+    let mut negated = false;
+    if peek_is(cs, *pos, '^') {
+        *pos += 1;
+        negated = true;
+    }
+    let mut items: std::vec::Vec<ClassItem> = std::vec![];
+    let mut first = true;
+    loop {
+        let mut closed = false;
+        match peek(cs, *pos) {
+            Some(ch) => {
+                if ch == ']' && !first {
+                    *pos += 1;
+                    closed = true;
+                }
+            }
+            None => {
+                panic!("bad pattern: unclosed character class");
+            }
+        }
+        if closed {
+            break;
+        }
+        first = false;
+        let c = match peek(cs, *pos) {
+            Some(x) => {
+                *pos += 1;
+                x
+            }
+            None => {
+                panic!("bad pattern: unclosed character class");
+            }
+        };
+        if c == '\\' {
+            let e = match peek(cs, *pos) {
+                Some(x) => {
+                    *pos += 1;
+                    x
+                }
+                None => {
+                    panic!("bad pattern: trailing escape in class");
+                }
+            };
+            if e == 'd' {
+                items.push(ClassItem::D);
+            } else if e == 's' {
+                items.push(ClassItem::S);
+            } else {
+                items.push(ClassItem::Ch(e));
+            }
+            continue;
+        }
+        if peek_is(cs, *pos, '-') {
+            let mut hi_ok = false;
+            match peek(cs, *pos + 1) {
+                Some(h) => {
+                    if h != ']' {
+                        hi_ok = true;
+                    }
+                }
+                None => {}
+            }
+            if hi_ok {
+                *pos += 1;
+                let hi = match peek(cs, *pos) {
+                    Some(x) => {
+                        *pos += 1;
+                        x
+                    }
+                    None => {
+                        panic!("bad pattern: unclosed character class");
+                    }
+                };
+                items.push(ClassItem::Range(c, hi));
+                continue;
+            }
+        }
+        items.push(ClassItem::Ch(c));
+    }
+    let ci = b.classes.len();
+    b.classes.push(ClassDef { negated: negated, items: items });
+    b.insts.push(Inst::Class { ci: ci });
+}
+
+fn re_compile(pattern: &str) -> Program {
+    let cs: std::vec::Vec<char> = pattern.chars().collect();
+    let mut pos = 0usize;
+    let mut ic = false;
+    if peek_is(&cs, 0, '(') && peek_is(&cs, 1, '?') && peek_is(&cs, 2, 'i') && peek_is(&cs, 3, ')') {
+        ic = true;
+        pos = 4;
+    }
+    let mut b = Program { insts: std::vec![], classes: std::vec![], ng: 0, ic: ic };
+    p_alt(&cs, &mut pos, &mut b);
+    if pos < cs.len() {
+        panic!("bad pattern: trailing input");
+    }
+    b.insts.push(Inst::Match);
+    b
+}
+
+// --- VM: backtracking, leftmost-first, lazy quantifiers --------------------
+
+fn ci_char_eq(expected: char, actual: char, ic: bool) -> bool {
+    if expected == actual {
+        true
+    } else if ic {
+        actual.eq_ignore_ascii_case(&expected)
+    } else {
+        false
+    }
+}
+
+fn flip_case(c: char) -> char {
+    let n = c as u32;
+    if n >= 65 && n <= 90 {
+        match char::from_u32(n + 32) {
+            Some(x) => x,
+            None => c,
+        }
+    } else if n >= 97 && n <= 122 {
+        match char::from_u32(n - 32) {
+            Some(x) => x,
+            None => c,
+        }
+    } else {
+        c
+    }
+}
+
+fn class_matches(items: &std::vec::Vec<ClassItem>, c: char, ic: bool) -> bool {
+    let mut i = 0usize;
+    while i < items.len() {
+        match &items[i] {
+            ClassItem::Ch(x) => {
+                if ci_char_eq(*x, c, ic) {
+                    return true;
+                }
+            }
+            ClassItem::Range(lo, hi) => {
+                if c >= *lo && c <= *hi {
+                    return true;
+                }
+                if ic {
+                    let f = flip_case(c);
+                    if f >= *lo && f <= *hi {
+                        return true;
+                    }
+                    // Fold the range endpoints too: (?i)[A-Z] must match 'a'.
+                    let fl = flip_case(*lo);
+                    let fh = flip_case(*hi);
+                    if f >= fl && f <= fh {
+                        return true;
+                    }
+                }
+            }
+            ClassItem::D => {
+                if c >= '0' && c <= '9' {
+                    return true;
+                }
+            }
+            ClassItem::S => {
+                if c.is_whitespace() {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn vm_run(
+    chars: &std::vec::Vec<char>,
+    start: usize,
+    prog: &Program,
+    budget: &mut i64,
+) -> Option<ReMatch> {
+    let mut caps: std::vec::Vec<i64> = std::vec![];
+    let mut k = 0usize;
+    while k < prog.ng * 2 {
+        caps.push(-1);
+        k += 1;
+    }
+    let mut stack: std::vec::Vec<Frame> = std::vec![];
+    let mut pc = 0usize;
+    let mut pos = start;
+    loop {
+        *budget -= 1;
+        if *budget < 0 {
+            return None;
+        }
+        match &prog.insts[pc] {
+            Inst::Match => {
+                return Some(ReMatch { start: start, end: pos, caps: caps });
+            }
+            Inst::Ch(x) => {
+                if pos < chars.len() && ci_char_eq(*x, chars[pos], prog.ic) {
+                    pos += 1;
+                    pc += 1;
+                } else {
+                    match stack.pop() {
+                        Some(f) => {
+                            pc = f.pc;
+                            pos = f.pos;
+                            caps = f.caps;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Inst::Any => {
+                if pos < chars.len() && chars[pos] != '\n' {
+                    pos += 1;
+                    pc += 1;
+                } else {
+                    match stack.pop() {
+                        Some(f) => {
+                            pc = f.pc;
+                            pos = f.pos;
+                            caps = f.caps;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Inst::Class { ci } => {
+                let mut hit = false;
+                if pos < chars.len() {
+                    let cd = &prog.classes[*ci];
+                    hit = class_matches(&cd.items, chars[pos], prog.ic);
+                    if cd.negated {
+                        hit = !hit;
+                    }
+                }
+                if hit {
+                    pos += 1;
+                    pc += 1;
+                } else {
+                    match stack.pop() {
+                        Some(f) => {
+                            pc = f.pc;
+                            pos = f.pos;
+                            caps = f.caps;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Inst::AssertStart => {
+                if pos == 0 {
+                    pc += 1;
+                } else {
+                    match stack.pop() {
+                        Some(f) => {
+                            pc = f.pc;
+                            pos = f.pos;
+                            caps = f.caps;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Inst::AssertEnd => {
+                if pos == chars.len() {
+                    pc += 1;
+                } else {
+                    match stack.pop() {
+                        Some(f) => {
+                            pc = f.pc;
+                            pos = f.pos;
+                            caps = f.caps;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Inst::Save(slot) => {
+                caps[*slot] = pos as i64;
+                pc += 1;
+            }
+            Inst::Split { a, b } => {
+                let mut snap: std::vec::Vec<i64> = std::vec![];
+                let mut si = 0usize;
+                while si < caps.len() {
+                    snap.push(caps[si]);
+                    si += 1;
+                }
+                stack.push(Frame { pc: *b, pos: pos, caps: snap });
+                pc = *a;
+            }
+            Inst::Jmp(t) => {
+                pc = *t;
+            }
+        }
+    }
+}
+
+fn re_find_from(
+    chars: &std::vec::Vec<char>,
+    from: usize,
+    prog: &Program,
+    budget: &mut i64,
+) -> Option<ReMatch> {
+    let mut start = from;
+    loop {
+        if let Some(x) = vm_run(chars, start, prog, budget) {
+            return Some(x);
+        }
+        if start >= chars.len() {
+            return None;
+        }
+        start += 1;
+    }
+}
+
+fn re_find(text: &str, prog: &Program) -> Option<ReMatch> {
+    let chars: std::vec::Vec<char> = text.chars().collect();
+    let mut budget: i64 = 2000000;
+    re_find_from(&chars, 0, prog, &mut budget)
+}
+
+fn re_is_match(text: &str, prog: &Program) -> bool {
+    let chars: std::vec::Vec<char> = text.chars().collect();
+    let mut budget: i64 = 2000000;
+    let m = re_find_from(&chars, 0, prog, &mut budget);
+    match m {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// `re.sub(prog, "", text)` — every use in the oracle replaces with the empty
+/// string, so this is the full replacement surface needed.
+fn re_replace_all(text: &str, prog: &Program) -> String {
+    let chars: std::vec::Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut seg_start = 0usize;
+    let mut search_from = 0usize;
+    let mut budget: i64 = 2000000;
+    loop {
+        if let Some(m) = re_find_from(&chars, search_from, prog, &mut budget) {
+            let mut i = seg_start;
+            while i < m.start {
+                out.push(chars[i]);
+                i += 1;
+            }
+            seg_start = m.end;
+            if m.end == m.start {
+                search_from = m.end + 1;
+                if search_from > chars.len() {
+                    break;
+                }
+            } else {
+                search_from = m.end;
+            }
+        } else {
+            let mut i = seg_start;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn re_span_text(chars: &std::vec::Vec<char>, from: usize, to: usize) -> String {
+    let mut t = to;
+    if t > chars.len() {
+        t = chars.len();
+    }
+    let mut f = from;
+    if f > t {
+        f = t;
+    }
+    let mut out = String::new();
+    let mut i = f;
+    while i < t {
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn re_span_text_of(text: &str, from: usize, to: usize) -> String {
+    let chars: std::vec::Vec<char> = text.chars().collect();
+    re_span_text(&chars, from, to)
+}
+
+fn re_group_span(m: &ReMatch, n: usize) -> Option<(usize, usize)> {
+    let si = 2 * (n - 1);
+    if si + 1 < m.caps.len() {
+        let s = m.caps[si];
+        let e = m.caps[si + 1];
+        if s >= 0 && e >= 0 {
+            return Some((s as usize, e as usize));
+        }
+    }
+    None
+}
+
+/// The oracle's `group()`: unset or absent groups yield the empty string.
+fn re_group_text(text: &str, m: &ReMatch, n: usize) -> String {
+    let span = re_group_span(m, n);
+    match span {
+        Some((s, e)) => re_span_text_of(text, s, e),
+        None => String::new(),
+    }
+}
+
+// ---- BEGIN GENERATED PATTERNS (tools/gen_parity.py) ----
+fn pat_numeric_prefix() -> &'static str { "^\\d+\\s*(?:[-.]?\\s*)?(?:[A-Z0-9+]{1,4}\\s*-\\s*)?" }
+
+fn pat_lang_prefix() -> &'static str { "^[A-Z0-9+]{1,4}\\s*-\\s*" }
+
+fn pat_year_in_parens() -> &'static str { "\\((\\d{4})\\)" }
+
+fn pat_only_year_in_parens() -> &'static str { "^\\s*\\(\\d{4}\\)\\s*$" }
+
+fn pat_all_caps_words() -> &'static str { "^[A-Z\\s,]+$" }
+
+fn pat_movie_duplicate() -> &'static str { "(?i)^(.+?)\\s*-\\s*[A-Z0-9+]{1,4}\\s*-\\s*(.+?)(?:\\s*\\([^)]*\\))?\\s*$" }
+
+fn pat_strip_parens() -> &'static str { "\\s*\\([^()]*\\)" }
+
+fn pat_has_lowercase() -> &'static str { "[a-z]" }
+
+fn pat_trailing_all_caps() -> &'static str { "\\s+[A-Z]{2,}(?:\\s+[A-Z]{2,})*,?\\s*$" }
+
+fn pat_series_simple_duplicate() -> &'static str { "(?i)^(.+?)\\s*-\\s*[A-Z0-9+]{1,4}\\s*-\\s*(.+?)(?:\\s*\\([^)]*\\))?(?:\\s*-\\s*S\\d{1,2}\\s*E\\d{1,2})?\\s*$" }
+
+fn pat_series_duplicate_1() -> &'static str { "^(.+?)\\s*\\([^)]*\\)\\s*-\\s*[A-Z0-9+]{1,4}\\s*-\\s*(.+?)\\s*\\((\\d{4})\\)" }
+
+fn pat_series_duplicate_2() -> &'static str { "^(.+?)\\s*\\((\\d{4})\\)\\s*-\\s*[A-Z0-9+]{1,4}\\s*-\\s*(.+?)(?:\\s*-\\s*S\\d{1,2}\\s*E\\d{1,2}|$)" }
+
+fn pat_series_duplicate_3() -> &'static str { "^(.+?)\\s*-\\s*[A-Z0-9+]{1,4}\\s*-\\s*(.+?)(?:\\s*-\\s*S\\d{1,2}\\s*E\\d{1,2}|$)" }
+
+fn pat_season_episode_only() -> &'static str { "(?i)^S\\d{1,2}\\s*E\\d{1,2}$" }
+
+fn pat_season_episode() -> &'static str { "(?i)S(\\d{1,2})\\s*E(\\d{1,2})" }
+
+fn pat_content_id() -> &'static str { "(?i)/(\\d+)\\.(mp4|mkv|avi|mov|m4v)$" }
+
+fn pat_invalid_filename_chars() -> &'static str { "[\\\\/:\"*?<>|#]+" }
+
+fn pat_season_episode_tail() -> &'static str { "(?i)[\\s\\-\\.]+S\\d{1,2}\\s*E\\d{1,2}.*$" }
+// ---- END GENERATED PATTERNS ----
+
+// ===========================================================================
+// Naming functions — ported from src/naming.rs
+// ===========================================================================
+
+/// Remove characters that are illegal in file names.
+pub fn safe_filename(name: &str) -> String {
+    let stripped = re_replace_all(name, &re_compile(pat_invalid_filename_chars()));
+    py_trim(stripped.as_str()).to_string()
+}
+
+/// Split on top-level commas (commas outside parentheses), mirroring the character loop
+/// the Python original uses. Parts are trimmed; empty parts produced by consecutive
+/// commas are kept, exactly like the original.
+fn split_top_level_commas(s: &str) -> std::vec::Vec<&str> {
+    let mut parts: std::vec::Vec<&str> = std::vec![];
+    let mut depth: i32 = 0;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    for c in s.chars() {
+        let l = c.len_utf8();
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+        } else if c == ',' && depth == 0 {
+            parts.push(py_trim(&s[start..index]));
+            start = index + l;
+        }
+        index += l;
+    }
+    let tail = &s[start..];
+    if !tail.is_empty() {
+        parts.push(py_trim(tail));
+    }
+    parts
+}
+
+/// Keep only the leading title when a name repeats itself as "French Title, English Title".
+fn drop_duplicate_comma_title(name: &str) -> String {
+    if !name.contains(",") {
+        return name.to_string();
+    }
+    let parts = split_top_level_commas(name);
+    if parts.len() <= 1 {
+        return name.to_string();
+    }
+    let second = py_trim(parts[1]);
+    if re_is_match(second, &re_compile(pat_only_year_in_parens())) {
+        return name.to_string();
+    }
+    let second_len = second.chars().count();
+    if (second_len >= 5 && !re_is_match(second, &re_compile(pat_all_caps_words())))
+        || second_len >= 10
+    {
+        return parts[0].to_string();
+    }
+    name.to_string()
+}
+
+/// Build the movie folder/file name from a playlist `tvg-name`.
+pub fn parse_movie_name(tvg_name: &str) -> String {
+    let s1 = re_replace_all(tvg_name, &re_compile(pat_numeric_prefix()));
+    let mut name = py_trim(s1.as_str()).to_string();
+    let s2 = re_replace_all(&name, &re_compile(pat_lang_prefix()));
+    name = py_trim(s2.as_str()).to_string();
+
+    // Grab the year before the comma/duplicate clean-up can destroy it.
+    let mut year = String::new();
+    let ym = re_find(&name, &re_compile(pat_year_in_parens()));
+    match ym {
+        Some(m) => {
+            year = re_span_text_of(&name, m.start, m.end);
+        }
+        None => {}
+    }
+
+    name = drop_duplicate_comma_title(&name);
+
+    let dm = re_find(&name, &re_compile(pat_movie_duplicate()));
+    match dm {
+        Some(m) => {
+            let first_s = re_group_text(&name, &m, 1);
+            let second_s = re_group_text(&name, &m, 2);
+            let first = py_trim(first_s.as_str());
+            let second = py_trim(second_s.as_str());
+            if first.to_lowercase() == second.to_lowercase() {
+                name = first.to_string();
+            }
+        }
+        None => {}
+    }
+
+    // Re-find the year: its position (and existence) may have changed.
+    let year_match = re_find(&name, &re_compile(pat_year_in_parens()));
+    let truncated = match &year_match {
+        Some(m) => {
+            year = re_span_text_of(&name, m.start, m.end);
+            py_trim(re_span_text_of(&name, 0, m.end).as_str()).to_string()
+        }
+        None => name.clone(),
+    };
+    name = py_trim(re_replace_all(&truncated, &re_compile(pat_strip_parens())).as_str())
+        .to_string();
+
+    // Trailing ALL-CAPS actor names only make sense after a mixed-case title.
+    if re_is_match(&name, &re_compile(pat_has_lowercase())) {
+        name = py_trim(re_replace_all(&name, &re_compile(pat_trailing_all_caps())).as_str())
+            .to_string();
+    }
+
+    if !year.is_empty() {
+        name.push(' ');
+        name.push_str(year.as_str());
+    }
+    safe_filename(&name)
+}
+
+// `re.sub(r'[\s\-\.]+S\d{1,2}\s*E\d{1,2}.*$', '', name, flags=re.IGNORECASE)`
+pub fn strip_season_episode_tail(name: &str) -> String {
+    re_replace_all(name, &re_compile(pat_season_episode_tail()))
+}
+
+/// Build the series folder name from a playlist `tvg-name`.
+pub fn parse_series_name(tvg_name: &str) -> String {
+    let s1 = re_replace_all(tvg_name, &re_compile(pat_numeric_prefix()));
+    let mut name = py_trim(s1.as_str()).to_string();
+    let s2 = re_replace_all(&name, &re_compile(pat_lang_prefix()));
+    name = py_trim(s2.as_str()).to_string();
+    name = drop_duplicate_comma_title(&name);
+
+    let sd = re_find(&name, &re_compile(pat_series_simple_duplicate()));
+    match sd {
+        Some(m) => {
+            let first_s = re_group_text(&name, &m, 1);
+            let second_s = re_group_text(&name, &m, 2);
+            let first = py_trim(first_s.as_str());
+            let second = py_trim(second_s.as_str());
+            if first.to_lowercase() == second.to_lowercase() {
+                name = first.to_string();
+                let t = strip_season_episode_tail(&name);
+                name = py_trim(t.as_str()).to_string();
+                let ym = re_find(&name, &re_compile(pat_year_in_parens()));
+                match ym {
+                    Some(ym_m) => {
+                        let year = re_span_text_of(&name, ym_m.start, ym_m.end);
+                        let st = re_replace_all(&name, &re_compile(pat_strip_parens()));
+                        name = py_trim(st.as_str()).to_string();
+                        name.push(' ');
+                        name.push_str(year.as_str());
+                    }
+                    None => {}
+                }
+                return safe_filename(&name);
+            }
+        }
+        None => {}
+    }
+
+    // "Show (year-range) - LANG - Show (year) - S01E01"
+    let d1 = re_find(&name, &re_compile(pat_series_duplicate_1()));
+    match d1 {
+        Some(m) => {
+            let show_raw = re_group_text(&name, &m, 2);
+            let show = py_trim(show_raw.as_str());
+            let year = re_group_text(&name, &m, 3);
+            name = format!("{} ({})", show, year.as_str());
+            let t = strip_season_episode_tail(&name);
+            name = py_trim(t.as_str()).to_string();
+            return safe_filename(&name);
+        }
+        None => {}
+    }
+
+    // "Show (year) - LANG - Show - S01E01"
+    let d2 = re_find(&name, &re_compile(pat_series_duplicate_2()));
+    match d2 {
+        Some(m) => {
+            let show_raw = re_group_text(&name, &m, 3);
+            let show = py_trim(show_raw.as_str());
+            if !show.is_empty() && !re_is_match(show, &re_compile(pat_season_episode_only())) {
+                let year = re_group_text(&name, &m, 2);
+                let built = format!("{} ({})", show, year.as_str());
+                return safe_filename(&built);
+            }
+        }
+        None => {}
+    }
+
+    // "Show - LANG - Show - S01E01" (only when no year is present anywhere)
+    if !re_is_match(&name, &re_compile(pat_year_in_parens())) {
+        let d3 = re_find(&name, &re_compile(pat_series_duplicate_3()));
+        match d3 {
+            Some(m) => {
+                let show_raw = re_group_text(&name, &m, 2);
+                let mut show = py_trim(show_raw.as_str()).to_string();
+                if !show.is_empty()
+                    && !re_is_match(show.as_str(), &re_compile(pat_season_episode_only()))
+                {
+                    let t = strip_season_episode_tail(&show);
+                    show = py_trim(t.as_str()).to_string();
+                    return safe_filename(&show);
+                }
+            }
+            None => {}
+        }
+    }
+
+    let mut year = String::new();
+    let ym = re_find(&name, &re_compile(pat_year_in_parens()));
+    match ym {
+        Some(m) => {
+            year = re_span_text_of(&name, m.start, m.end);
+        }
+        None => {}
+    }
+    let t = strip_season_episode_tail(&name);
+    name = py_trim(t.as_str()).to_string();
+    let st = re_replace_all(&name, &re_compile(pat_strip_parens()));
+    name = py_trim(st.as_str()).to_string();
+    if !year.is_empty() {
+        name.push(' ');
+        name.push_str(year.as_str());
+    }
+    safe_filename(&name)
+}
+
+fn parse_u32_default(s: &str, default: u32) -> u32 {
+    let mut n: u32 = 0;
+    let mut seen = false;
+    let mut valid = true;
+    for c in s.chars() {
+        if c >= '0' && c <= '9' {
+            n = n * 10 + ((c as u32) - 48);
+            seen = true;
+        } else {
+            valid = false;
+        }
+    }
+    if valid && seen {
+        n
+    } else {
+        default
+    }
+}
+
+/// Zero-pad to two digits, matching the oracle's `{:02}`.
+fn pad2(n: u32) -> String {
+    if n < 10 {
+        format!("0{}", n)
+    } else {
+        format!("{}", n)
+    }
+}
+
+/// `(Season folder, episode file prefix)`; defaults to `Season 1` / `S01E01`.
+pub fn extract_season_episode(tvg_name: &str) -> (String, String) {
+    let sm = re_find(tvg_name, &re_compile(pat_season_episode()));
+    match sm {
+        Some(m) => {
+            let season_s = re_group_text(tvg_name, &m, 1);
+            let episode_s = re_group_text(tvg_name, &m, 2);
+            let season = parse_u32_default(season_s.as_str(), 0);
+            let episode = parse_u32_default(episode_s.as_str(), 0);
+            (
+                format!("Season {}", season),
+                format!("S{}E{}", pad2(season), pad2(episode)),
+            )
+        }
+        None => ("Season 1".to_string(), "S01E01".to_string()),
+    }
+}
+
+/// Numeric content id taken from the stream URL, e.g. `.../822036.mp4` -> `822036`.
+pub fn extract_content_id(url: &str) -> Option<String> {
+    let m = re_find(url, &re_compile(pat_content_id()));
+    match m {
+        Some(mm) => Some(re_group_text(url, &mm, 1)),
+        None => None,
+    }
+}
+
+/// Leading `XX|` country code of a channel name.
+pub fn extract_country_code(tvg_name: &str) -> Option<&str> {
+    let bytes = tvg_name.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1].is_ascii_uppercase()
+        && bytes[2] == b'|'
+    {
+        Some(&tvg_name[..2])
+    } else {
+        None
+    }
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+fn opt_case(o: Option<String>) -> String {
+    match o {
+        Some(v) => v,
+        None => String::new(),
+    }
+}
+
+fn opt_case_str(o: Option<&str>) -> String {
+    match o {
+        Some(v) => v.to_string(),
+        None => String::new(),
+    }
+}
+
+#[test]
+fn engine_literals_and_anchors() {
+    let p = re_compile("^ab$");
+    if !re_is_match("ab", &p) {
+        panic!("anchored literal should match");
+    }
+    if re_is_match("abc", &p) {
+        panic!("$ anchor should reject abc");
+    }
+    if re_is_match("xab", &p) {
+        panic!("^ anchor should reject xab");
+    }
+}
+
+#[test]
+fn engine_greedy_vs_lazy() {
+    let text = "x1y2y";
+    let gm = re_find(text, &re_compile("x.*y"));
+    let lm = re_find(text, &re_compile("x.*?y"));
+    match gm {
+        Some(m) => {
+            if m.end != 5 {
+                panic!("greedy .* should reach the last y");
+            }
+        }
+        None => {
+            panic!("greedy pattern should match");
+        }
+    }
+    match lm {
+        Some(m) => {
+            if m.end != 3 {
+                panic!("lazy .*? should stop at the first y");
+            }
+        }
+        None => {
+            panic!("lazy pattern should match");
+        }
+    }
+    let pm = re_find("aaa", &re_compile("^a+$"));
+    match pm {
+        Some(m) => {
+            if m.start != 0 || m.end != 3 {
+                panic!("greedy + should consume all aaa");
+            }
+        }
+        None => {
+            panic!("^a+$ should match aaa");
+        }
+    }
+}
+
+#[test]
+fn engine_star_matches_empty() {
+    let m = re_find("bbb", &re_compile("a*"));
+    match m {
+        Some(m) => {
+            if m.start != 0 || m.end != 0 {
+                panic!("a* should match empty at 0");
+            }
+        }
+        None => {
+            panic!("a* should always match");
+        }
+    }
+}
+
+#[test]
+fn engine_case_insensitive() {
+    let p = re_compile("(?i)^hello$");
+    if !re_is_match("HeLLo", &p) {
+        panic!("(?i) should fold case");
+    }
+    if !re_is_match("HELLO", &p) {
+        panic!("(?i) should fold upper");
+    }
+    if re_is_match("hell", &p) {
+        panic!("(?i) should not drop the $ anchor");
+    }
+    let cp = re_compile("(?i)[A-Z]+$");
+    if !re_is_match("abC", &cp) {
+        panic!("(?i) should fold inside character ranges");
+    }
+}
+
+#[test]
+fn engine_classes_and_escapes() {
+    let up = re_compile("^[A-Z]+$");
+    if !re_is_match("ABC", &up) {
+        panic!("range should match");
+    }
+    if re_is_match("AbC", &up) {
+        panic!("range should be case-sensitive by default");
+    }
+    let np = re_compile("^[^()]+$");
+    if !re_is_match("abc", &np) {
+        panic!("negated class should match parens-free text");
+    }
+    if re_is_match("a(c", &np) {
+        panic!("negated class should reject parens");
+    }
+    let dp = re_compile("^\\d+$");
+    if !re_is_match("42", &dp) {
+        panic!("\\d should match digits");
+    }
+    if re_is_match("4x", &dp) {
+        panic!("\\d should reject letters");
+    }
+    let sp = re_compile("^\\s+a$");
+    if !re_is_match("  a", &sp) {
+        panic!("\\s should match spaces");
+    }
+    let bq = re_compile("^[A-Z0-9+]{1,4}$");
+    if !re_is_match("A1+2", &bq) {
+        panic!("1-to-4 bounded should match 4 chars");
+    }
+    if re_is_match("ABCDE", &bq) {
+        panic!("1-to-4 bounded should reject 5 chars");
+    }
+    if re_is_match("", &bq) {
+        panic!("1-to-4 bounded should reject empty");
+    }
+    let ex = re_compile("^a{2}$");
+    if !re_is_match("aa", &ex) {
+        panic!("exact-2 should match aa");
+    }
+    if re_is_match("a", &ex) {
+        panic!("exact-2 should reject a");
+    }
+    if re_is_match("aaa", &ex) {
+        panic!("exact-2 should reject aaa");
+    }
+    let q = re_compile("^ab?$");
+    if !re_is_match("a", &q) || !re_is_match("ab", &q) {
+        panic!("? should allow zero or one");
+    }
+    if re_is_match("abc", &q) {
+        panic!("? should not allow two");
+    }
+}
+
+#[test]
+fn engine_alternation_and_groups() {
+    // Leftmost-first: 'a' is preferred over 'ab' when neither is anchored.
+    let m = re_find("ab", &re_compile("a|ab"));
+    match m {
+        Some(m) => {
+            if m.end - m.start != 1 {
+                panic!("leftmost-first should prefer 'a'");
+            }
+        }
+        None => {
+            panic!("alternation should match");
+        }
+    }
+    // Empty alternative branch.
+    let m2 = re_find("", &re_compile("^(a|b|)$"));
+    match m2 {
+        Some(m) => {
+            if m.start != 0 || m.end != 0 {
+                panic!("empty branch should match empty");
+            }
+        }
+        None => {
+            panic!("empty branch should match");
+        }
+    }
+    // Unset group reads as the empty string, like the oracle's group().
+    let m3 = re_find("b", &re_compile("^(a)|(b)$"));
+    match m3 {
+        Some(m) => {
+            if re_group_text("b", &m, 1).as_str() != "" {
+                panic!("unset group should be empty");
+            }
+            if re_group_text("b", &m, 2).as_str() != "b" {
+                panic!("set group should read back");
+            }
+        }
+        None => {
+            panic!("group alternation should match");
+        }
+    }
+}
+
+#[test]
+fn engine_replace_all() {
+    let p = re_compile("\\s*\\([^)]*\\)");
+    if re_replace_all("a (b) c (d)", &p).as_str() != "a c" {
+        panic!("replace_all should remove every match");
+    }
+    // Empty-match loop guard: a pattern that matches empty everywhere must not hang.
+    let p2 = re_compile("x*");
+    if re_replace_all("aba", &p2).as_str() != "aba" {
+        panic!("empty-match replace_all should be a no-op");
+    }
+}
+
+#[test]
+fn season_episode_extraction() {
+    let (season, episode) = extract_season_episode("Show S01 E02 Title");
+    assert_eq!(season.as_str(), "Season 1");
+    assert_eq!(episode.as_str(), "S01E02");
+    let (season2, episode2) = extract_season_episode("show s9e10");
+    assert_eq!(season2.as_str(), "Season 9");
+    assert_eq!(episode2.as_str(), "S09E10");
+    let (season3, episode3) = extract_season_episode("no episode here");
+    assert_eq!(season3.as_str(), "Season 1");
+    assert_eq!(episode3.as_str(), "S01E01");
+}
+
+#[test]
+fn content_id_and_country_code() {
+    match extract_content_id("http://h/a/b/822036.mp4") {
+        Some(v) => assert_eq!(v.as_str(), "822036"),
+        None => panic!("expected content id"),
+    }
+    match extract_content_id("http://h/12345.MKV") {
+        Some(v) => assert_eq!(v.as_str(), "12345"),
+        None => panic!("expected content id (case-insensitive ext)"),
+    }
+    match extract_content_id("http://h/movie.mp4?x=1") {
+        Some(_) => panic!("query string should defeat the $ anchor"),
+        None => {}
+    }
+    match extract_content_id("movie.mp4") {
+        Some(_) => panic!("no /digits/ segment"),
+        None => {}
+    }
+    match extract_country_code("AR| BEIN SPORT") {
+        Some(v) => assert_eq!(v, "AR"),
+        None => panic!("expected country code"),
+    }
+    match extract_country_code("A| BEIN") {
+        Some(_) => panic!("single letter is not a country code"),
+        None => {}
+    }
+    match extract_country_code("Regular Channel") {
+        Some(_) => panic!("no pipe"),
+        None => {}
+    }
+    match extract_country_code("AR") {
+        Some(_) => panic!("too short"),
+        None => {}
+    }
+}
+
+#[test]
+fn safe_filename_strips_invalid_characters() {
+    assert_eq!(safe_filename("a/b\\c").as_str(), "abc");
+    assert_eq!(safe_filename("a:b").as_str(), "ab");
+    assert_eq!(safe_filename("a|b").as_str(), "ab");
+    assert_eq!(safe_filename("..").as_str(), "..");
+    assert_eq!(safe_filename("").as_str(), "");
+}
+
+// Every pattern extracted from the oracle must at least compile: these are the
+// regression guard for `tools/gen_parity.py`'s output (18 static_re! declarations
+// in src/naming.rs). Match behaviour is pinned by the generated parity cases.
+#[test]
+fn compile_pat_00() { let _ = re_compile(pat_numeric_prefix()); }
+#[test]
+fn compile_pat_01() { let _ = re_compile(pat_lang_prefix()); }
+#[test]
+fn compile_pat_02() { let _ = re_compile(pat_year_in_parens()); }
+#[test]
+fn compile_pat_03() { let _ = re_compile(pat_only_year_in_parens()); }
+#[test]
+fn compile_pat_04() { let _ = re_compile(pat_all_caps_words()); }
+#[test]
+fn compile_pat_05() { let _ = re_compile(pat_movie_duplicate()); }
+#[test]
+fn compile_pat_06() { let _ = re_compile(pat_strip_parens()); }
+#[test]
+fn compile_pat_07() { let _ = re_compile(pat_has_lowercase()); }
+#[test]
+fn compile_pat_08() { let _ = re_compile(pat_trailing_all_caps()); }
+#[test]
+fn compile_pat_09() { let _ = re_compile(pat_series_simple_duplicate()); }
+#[test]
+fn compile_pat_10() { let _ = re_compile(pat_series_duplicate_1()); }
+#[test]
+fn compile_pat_11() { let _ = re_compile(pat_series_duplicate_2()); }
+#[test]
+fn compile_pat_12() { let _ = re_compile(pat_series_duplicate_3()); }
+#[test]
+fn compile_pat_13() { let _ = re_compile(pat_season_episode_only()); }
+#[test]
+fn compile_pat_14() { let _ = re_compile(pat_season_episode()); }
+#[test]
+fn compile_pat_15() { let _ = re_compile(pat_content_id()); }
+#[test]
+fn compile_pat_16() { let _ = re_compile(pat_invalid_filename_chars()); }
+#[test]
+fn compile_pat_17() { let _ = re_compile(pat_season_episode_tail()); }
+
+// Direct coverage of class_matches (every item kind) and of the compiled
+// class/escape/anchor paths — the layers the parity cases only reach
+// indirectly. These pin the two bugs found during the port: a Class
+// instruction that did not consume its character, and a class-range parser
+// that missed `a-b` (both would still "compile", so only matching catches
+// them).
+#[test]
+fn engine_class_primitives() {
+    let mut items1: std::vec::Vec<ClassItem> = std::vec![];
+    items1.push(ClassItem::D);
+    if !class_matches(&items1, '5', false) {
+        panic!("class_matches: \\d item should match '5'");
+    }
+    let mut items2: std::vec::Vec<ClassItem> = std::vec![];
+    items2.push(ClassItem::Range('0', '9'));
+    if !class_matches(&items2, '5', false) {
+        panic!("class_matches: Range('0','9') should match '5'");
+    }
+    let mut items3: std::vec::Vec<ClassItem> = std::vec![];
+    items3.push(ClassItem::Ch('/'));
+    if !class_matches(&items3, '/', false) {
+        panic!("class_matches: Ch('/') should match '/'");
+    }
+    let mut items4: std::vec::Vec<ClassItem> = std::vec![];
+    items4.push(ClassItem::S);
+    if !class_matches(&items4, ' ', false) {
+        panic!("class_matches: \\s item should match ' '");
+    }
+    let p1 = re_compile("[A-Z]");
+    if re_find("A", &p1).is_none() {
+        panic!("[A-Z] should match A");
+    }
+    let p2 = re_compile("^\\d$");
+    if re_find("5", &p2).is_none() {
+        panic!("^\\d$ should match 5");
+    }
+    let p3 = re_compile("^[A-Z]+$");
+    if !re_is_match("ABC", &p3) {
+        panic!("^[A-Z]+$ should match ABC");
+    }
+    let p4 = re_compile("[^A]");
+    if re_find("B", &p4).is_none() {
+        panic!("[^A] should match B");
+    }
+    let p5 = re_compile("[0-9]");
+    if re_find("5", &p5).is_none() {
+        panic!("[0-9] should match 5");
+    }
+}
+
+#[test]
+fn engine_escape_paths() {
+    if re_find("d", &re_compile("d")).is_none() {
+        panic!("plain 'd' should match 'd'");
+    }
+    if re_find("5", &re_compile("[\\d]")).is_none() {
+        panic!("[\\d] should match 5");
+    }
+    if re_find("5", &re_compile("\\d")).is_none() {
+        panic!("\\d should match 5");
+    }
+    if re_find("5", &re_compile("^\\d$")).is_none() {
+        panic!("^\\d$ should match 5");
+    }
+    if re_find("\\", &re_compile("\\\\")).is_none() {
+        panic!("a doubled-backslash pattern should match one backslash");
+    }
+    if re_find(" ", &re_compile("\\s")).is_none() {
+        panic!("\\s should match a space");
+    }
+}
+
+#[test]
+fn engine_anchor_class_matrix() {
+    if re_find("5", &re_compile("^\\d")).is_none() {
+        panic!("^\\d should match 5");
+    }
+    if re_find("5", &re_compile("\\d$")).is_none() {
+        panic!("\\d$ should match 5");
+    }
+    if re_find("5", &re_compile("^5$")).is_none() {
+        panic!("^5$ should match 5");
+    }
+    if re_find("5", &re_compile("^[0-9]$")).is_none() {
+        panic!("^[0-9]$ should match 5");
+    }
+}
+
+// ---- BEGIN GENERATED PARITY CASES (tools/gen_parity.py) ----
+#[test]
+fn parity_safe_filename() {
+    assert_eq!(safe_filename("a/b:c*d?e<f>g#h|i").as_str(), "abcdefghi");
+    assert_eq!(safe_filename("  a/b:c*d?e<f>g#h|i  ").as_str(), "abcdefghi");
+    assert_eq!(safe_filename("Normal Name").as_str(), "Normal Name");
+    assert_eq!(safe_filename("..").as_str(), "..");
+    assert_eq!(safe_filename("...").as_str(), "...");
+    assert_eq!(safe_filename("aaa").as_str(), "aaa");
+    assert_eq!(safe_filename("été").as_str(), "été");
+    assert_eq!(safe_filename("日本語").as_str(), "日本語");
+    assert_eq!(safe_filename("tab\tsep").as_str(), "tab\tsep");
+    assert_eq!(safe_filename("line\nbreak").as_str(), "line\nbreak");
+    assert_eq!(safe_filename("null\u{0}byte").as_str(), "null\u{0}byte");
+    assert_eq!(safe_filename("emoji 😀 name").as_str(), "emoji 😀 name");
+    assert_eq!(safe_filename("Consecutive   Spaces").as_str(), "Consecutive   Spaces");
+    assert_eq!(safe_filename(" trailing").as_str(), "trailing");
+    assert_eq!(safe_filename("trailing ").as_str(), "trailing");
+    assert_eq!(safe_filename("\"quoted\"").as_str(), "quoted");
+    assert_eq!(safe_filename("|pipe|").as_str(), "pipe");
+    assert_eq!(safe_filename("back\\slash").as_str(), "backslash");
+}
+
+#[test]
+fn parity_parse_movie_name() {
+    assert_eq!(parse_movie_name("Blade Runner (1982)").as_str(), "Blade Runner (1982)");
+    assert_eq!(parse_movie_name("[CR] Blade Runner (1982)").as_str(), "[CR] Blade Runner (1982)");
+    assert_eq!(parse_movie_name("[FW] The Matrix (1999)").as_str(), "[FW] The Matrix (1999)");
+    assert_eq!(parse_movie_name("[Group Name] Some Movie (2020)").as_str(), "[Group Name] Some Movie (2020)");
+    assert_eq!(parse_movie_name("[] Empty Prefix (2020)").as_str(), "[] Empty Prefix (2020)");
+    assert_eq!(parse_movie_name("[Unbalanced Movie (2020)").as_str(), "[Unbalanced Movie (2020)");
+    assert_eq!(parse_movie_name("Inception (2010) (1080p)").as_str(), "Inception (2010)");
+    assert_eq!(parse_movie_name("Inception (2010) [1080p] [_subs]").as_str(), "Inception (2010)");
+    assert_eq!(parse_movie_name("The Matrix (1999), 1999").as_str(), "The Matrix (1999)");
+    assert_eq!(parse_movie_name("Being (1998), 1998").as_str(), "Being (1998)");
+    assert_eq!(parse_movie_name("Film, TV").as_str(), "Film,");
+    assert_eq!(parse_movie_name("Film, TV Show").as_str(), "Film");
+    assert_eq!(parse_movie_name("A Quiet Place (A Quiet Place), 2018").as_str(), "A Quiet Place, 2018");
+    assert_eq!(parse_movie_name("Movie, The (2001)").as_str(), "Movie (2001)");
+    assert_eq!(parse_movie_name("Movie, the (2001)").as_str(), "Movie (2001)");
+    assert_eq!(parse_movie_name("Movie, THE (2001)").as_str(), "Movie (2001)");
+    assert_eq!(parse_movie_name("Some Movie, Another Title (2021)").as_str(), "Some Movie (2021)");
+    assert_eq!(parse_movie_name("Movie 2010").as_str(), "Movie 2010");
+    assert_eq!(parse_movie_name("Movie (2010").as_str(), "Movie (2010");
+    assert_eq!(parse_movie_name("Movie 1999 (2010)").as_str(), "Movie 1999 (2010)");
+    assert_eq!(parse_movie_name("2001 A Space Odyssey (1968)").as_str(), "A Space Odyssey (1968)");
+    assert_eq!(parse_movie_name("12 Years a Slave (2013)").as_str(), "Years a Slave (2013)");
+    assert_eq!(parse_movie_name("The.Movie.2010.1080p.WEB-DL").as_str(), "The.Movie.2010.1080p.WEB-DL");
+    assert_eq!(parse_movie_name("THE MATRIX (1999)").as_str(), "THE MATRIX (1999)");
+    assert_eq!(parse_movie_name("Movie (2010) HDRiTS").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) 3D SBS").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) TRUEFRENCH").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) MULTi").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) VOSTFR").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) FRENCH").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) HD").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) SD").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) HDTV").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) DVDRIP").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) OFDB").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) IMAX").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) - Extended").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) (4K) (2010)").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (19)99").as_str(), "Movie99");
+    assert_eq!(parse_movie_name("Movie (2100)").as_str(), "Movie (2100)");
+    assert_eq!(parse_movie_name("Movie (1000)").as_str(), "Movie (1000)");
+    assert_eq!(parse_movie_name("").as_str(), "");
+    assert_eq!(parse_movie_name("   ").as_str(), "");
+    assert_eq!(parse_movie_name("  Spaces (2000)  ").as_str(), "Spaces (2000)");
+    assert_eq!(parse_movie_name("Türkçe Film (2020) İÇİN").as_str(), "Türkçe Film (2020)");
+    assert_eq!(parse_movie_name("映画 (1985)").as_str(), "映画 (1985)");
+    assert_eq!(parse_movie_name("Movie (2010) (").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("(2010)").as_str(), "(2010)");
+    assert_eq!(parse_movie_name("A").as_str(), "A");
+    assert_eq!(parse_movie_name("A B C D E F G H I J (2000)").as_str(), "A B C D E F G H I J (2000)");
+    assert_eq!(parse_movie_name("Name With S01E02 Inside (2010)").as_str(), "Name With S01E02 Inside (2010)");
+    assert_eq!(parse_movie_name("Movie (2010) S02E03").as_str(), "Movie (2010)");
+    assert_eq!(parse_movie_name("Season 2 Episode 3 Movie (2010)").as_str(), "Season 2 Episode 3 Movie (2010)");
+    assert_eq!(parse_movie_name("Movie (2010), Extra, Data").as_str(), "Movie (2010)");
+}
+
+#[test]
+fn parity_parse_series_name() {
+    assert_eq!(parse_series_name("Breaking Bad S01E01").as_str(), "Breaking Bad");
+    assert_eq!(parse_series_name("Breaking Bad - S01E01 Pilot").as_str(), "Breaking Bad");
+    assert_eq!(parse_series_name("breaking bad s01e01").as_str(), "breaking bad");
+    assert_eq!(parse_series_name("Breaking.Bad.S01E01.1080p").as_str(), "Breaking.Bad");
+    assert_eq!(parse_series_name("Breaking Bad 1x01").as_str(), "Breaking Bad 1x01");
+    assert_eq!(parse_series_name("Breaking Bad S1E1").as_str(), "Breaking Bad");
+    assert_eq!(parse_series_name("Breaking Bad Season 1 Episode 1").as_str(), "Breaking Bad Season 1 Episode 1");
+    assert_eq!(parse_series_name("Breaking Bad (2008) S01E01").as_str(), "Breaking Bad (2008)");
+    assert_eq!(parse_series_name("[GRP] Breaking Bad (2008) S01E01").as_str(), "[GRP] Breaking Bad (2008)");
+    assert_eq!(parse_series_name("Breaking Bad S01E01 (2008)").as_str(), "Breaking Bad (2008)");
+    assert_eq!(parse_series_name("Breaking Bad S01E011").as_str(), "Breaking Bad");
+    assert_eq!(parse_series_name("Breaking Bad S012E034").as_str(), "Breaking Bad S012E034");
+    assert_eq!(parse_series_name("Breaking Bad S01").as_str(), "Breaking Bad S01");
+    assert_eq!(parse_series_name("Breaking Bad E01").as_str(), "Breaking Bad E01");
+    assert_eq!(parse_series_name("Breaking Bad").as_str(), "Breaking Bad");
+    assert_eq!(parse_series_name("Breaking Bad (2008)").as_str(), "Breaking Bad (2008)");
+    assert_eq!(parse_series_name("Breaking Bad (2008) (2009)").as_str(), "Breaking Bad (2008)");
+    assert_eq!(parse_series_name("Dark S03E06 (2017)").as_str(), "Dark (2017)");
+    assert_eq!(parse_series_name("Dark - S03E06 - Traps and Dopplers").as_str(), "Dark");
+    assert_eq!(parse_series_name("Dark S03E06 1080p WEB").as_str(), "Dark");
+    assert_eq!(parse_series_name("The Boys S04E08").as_str(), "The Boys");
+    assert_eq!(parse_series_name("The Boys, S04E08").as_str(), "The Boys");
+    assert_eq!(parse_series_name("Sh?gg! Beats S01E01").as_str(), "Shgg! Beats");
+    assert_eq!(parse_series_name("Тест S01E01").as_str(), "Тест");
+    assert_eq!(parse_series_name("Тест (2010) S01E02 Episode Name").as_str(), "Тест (2010)");
+    assert_eq!(parse_series_name("Some Show S01E01 (720p)[GROUP]").as_str(), "Some Show");
+    assert_eq!(parse_series_name("Show 1x1").as_str(), "Show 1x1");
+    assert_eq!(parse_series_name("Show 01x01").as_str(), "Show 01x01");
+    assert_eq!(parse_series_name("Show S01E01 2020").as_str(), "Show");
+    assert_eq!(parse_series_name("Show (2020) 2021 S01E01").as_str(), "Show 2021 (2020)");
+    assert_eq!(parse_series_name("S01E01 Only Episodes").as_str(), "S01E01 Only Episodes");
+    assert_eq!(parse_series_name("").as_str(), "");
+    assert_eq!(parse_series_name("   ").as_str(), "");
+    assert_eq!(parse_series_name("One").as_str(), "One");
+    assert_eq!(parse_series_name("A B C D E F G").as_str(), "A B C D E F G");
+    assert_eq!(parse_series_name("Season 2 Episode 3 Show").as_str(), "Season 2 Episode 3 Show");
+    assert_eq!(parse_series_name("Breaking Bad S01E01 S02E02").as_str(), "Breaking Bad");
+    assert_eq!(parse_series_name("One Two Three Four Five Six S01E01").as_str(), "One Two Three Four Five Six");
+    assert_eq!(parse_series_name("One Two Three Four Five Six Seven Eight S01E01").as_str(), "One Two Three Four Five Six Seven Eight");
+    assert_eq!(parse_series_name("Show (2008) S01E01 (2008)").as_str(), "Show (2008)");
+}
+
+#[test]
+fn parity_extract_season_episode() {
+    let (s0, e0) = extract_season_episode("Blade Runner (1982)");
+    assert_eq!(s0.as_str(), "Season 1");
+    assert_eq!(e0.as_str(), "S01E01");
+    let (s1, e1) = extract_season_episode("[CR] Blade Runner (1982)");
+    assert_eq!(s1.as_str(), "Season 1");
+    assert_eq!(e1.as_str(), "S01E01");
+    let (s2, e2) = extract_season_episode("[FW] The Matrix (1999)");
+    assert_eq!(s2.as_str(), "Season 1");
+    assert_eq!(e2.as_str(), "S01E01");
+    let (s3, e3) = extract_season_episode("[Group Name] Some Movie (2020)");
+    assert_eq!(s3.as_str(), "Season 1");
+    assert_eq!(e3.as_str(), "S01E01");
+    let (s4, e4) = extract_season_episode("[] Empty Prefix (2020)");
+    assert_eq!(s4.as_str(), "Season 1");
+    assert_eq!(e4.as_str(), "S01E01");
+    let (s5, e5) = extract_season_episode("[Unbalanced Movie (2020)");
+    assert_eq!(s5.as_str(), "Season 1");
+    assert_eq!(e5.as_str(), "S01E01");
+    let (s6, e6) = extract_season_episode("Inception (2010) (1080p)");
+    assert_eq!(s6.as_str(), "Season 1");
+    assert_eq!(e6.as_str(), "S01E01");
+    let (s7, e7) = extract_season_episode("Inception (2010) [1080p] [_subs]");
+    assert_eq!(s7.as_str(), "Season 1");
+    assert_eq!(e7.as_str(), "S01E01");
+    let (s8, e8) = extract_season_episode("The Matrix (1999), 1999");
+    assert_eq!(s8.as_str(), "Season 1");
+    assert_eq!(e8.as_str(), "S01E01");
+    let (s9, e9) = extract_season_episode("Being (1998), 1998");
+    assert_eq!(s9.as_str(), "Season 1");
+    assert_eq!(e9.as_str(), "S01E01");
+    let (s10, e10) = extract_season_episode("Film, TV");
+    assert_eq!(s10.as_str(), "Season 1");
+    assert_eq!(e10.as_str(), "S01E01");
+    let (s11, e11) = extract_season_episode("Film, TV Show");
+    assert_eq!(s11.as_str(), "Season 1");
+    assert_eq!(e11.as_str(), "S01E01");
+    let (s12, e12) = extract_season_episode("A Quiet Place (A Quiet Place), 2018");
+    assert_eq!(s12.as_str(), "Season 1");
+    assert_eq!(e12.as_str(), "S01E01");
+    let (s13, e13) = extract_season_episode("Movie, The (2001)");
+    assert_eq!(s13.as_str(), "Season 1");
+    assert_eq!(e13.as_str(), "S01E01");
+    let (s14, e14) = extract_season_episode("Movie, the (2001)");
+    assert_eq!(s14.as_str(), "Season 1");
+    assert_eq!(e14.as_str(), "S01E01");
+    let (s15, e15) = extract_season_episode("Movie, THE (2001)");
+    assert_eq!(s15.as_str(), "Season 1");
+    assert_eq!(e15.as_str(), "S01E01");
+    let (s16, e16) = extract_season_episode("Some Movie, Another Title (2021)");
+    assert_eq!(s16.as_str(), "Season 1");
+    assert_eq!(e16.as_str(), "S01E01");
+    let (s17, e17) = extract_season_episode("Movie 2010");
+    assert_eq!(s17.as_str(), "Season 1");
+    assert_eq!(e17.as_str(), "S01E01");
+    let (s18, e18) = extract_season_episode("Movie (2010");
+    assert_eq!(s18.as_str(), "Season 1");
+    assert_eq!(e18.as_str(), "S01E01");
+    let (s19, e19) = extract_season_episode("Movie 1999 (2010)");
+    assert_eq!(s19.as_str(), "Season 1");
+    assert_eq!(e19.as_str(), "S01E01");
+    let (s20, e20) = extract_season_episode("Breaking Bad S01E01");
+    assert_eq!(s20.as_str(), "Season 1");
+    assert_eq!(e20.as_str(), "S01E01");
+    let (s21, e21) = extract_season_episode("Breaking Bad - S01E01 Pilot");
+    assert_eq!(s21.as_str(), "Season 1");
+    assert_eq!(e21.as_str(), "S01E01");
+    let (s22, e22) = extract_season_episode("breaking bad s01e01");
+    assert_eq!(s22.as_str(), "Season 1");
+    assert_eq!(e22.as_str(), "S01E01");
+    let (s23, e23) = extract_season_episode("Breaking.Bad.S01E01.1080p");
+    assert_eq!(s23.as_str(), "Season 1");
+    assert_eq!(e23.as_str(), "S01E01");
+    let (s24, e24) = extract_season_episode("Breaking Bad 1x01");
+    assert_eq!(s24.as_str(), "Season 1");
+    assert_eq!(e24.as_str(), "S01E01");
+    let (s25, e25) = extract_season_episode("Breaking Bad S1E1");
+    assert_eq!(s25.as_str(), "Season 1");
+    assert_eq!(e25.as_str(), "S01E01");
+    let (s26, e26) = extract_season_episode("Breaking Bad Season 1 Episode 1");
+    assert_eq!(s26.as_str(), "Season 1");
+    assert_eq!(e26.as_str(), "S01E01");
+    let (s27, e27) = extract_season_episode("Breaking Bad (2008) S01E01");
+    assert_eq!(s27.as_str(), "Season 1");
+    assert_eq!(e27.as_str(), "S01E01");
+    let (s28, e28) = extract_season_episode("[GRP] Breaking Bad (2008) S01E01");
+    assert_eq!(s28.as_str(), "Season 1");
+    assert_eq!(e28.as_str(), "S01E01");
+    let (s29, e29) = extract_season_episode("Breaking Bad S01E01 (2008)");
+    assert_eq!(s29.as_str(), "Season 1");
+    assert_eq!(e29.as_str(), "S01E01");
+    let (s30, e30) = extract_season_episode("Breaking Bad S01E011");
+    assert_eq!(s30.as_str(), "Season 1");
+    assert_eq!(e30.as_str(), "S01E01");
+    let (s31, e31) = extract_season_episode("Breaking Bad S012E034");
+    assert_eq!(s31.as_str(), "Season 1");
+    assert_eq!(e31.as_str(), "S01E01");
+    let (s32, e32) = extract_season_episode("Breaking Bad S01");
+    assert_eq!(s32.as_str(), "Season 1");
+    assert_eq!(e32.as_str(), "S01E01");
+    let (s33, e33) = extract_season_episode("Breaking Bad E01");
+    assert_eq!(s33.as_str(), "Season 1");
+    assert_eq!(e33.as_str(), "S01E01");
+    let (s34, e34) = extract_season_episode("Breaking Bad");
+    assert_eq!(s34.as_str(), "Season 1");
+    assert_eq!(e34.as_str(), "S01E01");
+    let (s35, e35) = extract_season_episode("Breaking Bad (2008)");
+    assert_eq!(s35.as_str(), "Season 1");
+    assert_eq!(e35.as_str(), "S01E01");
+    let (s36, e36) = extract_season_episode("Breaking Bad (2008) (2009)");
+    assert_eq!(s36.as_str(), "Season 1");
+    assert_eq!(e36.as_str(), "S01E01");
+    let (s37, e37) = extract_season_episode("Dark S03E06 (2017)");
+    assert_eq!(s37.as_str(), "Season 3");
+    assert_eq!(e37.as_str(), "S03E06");
+    let (s38, e38) = extract_season_episode("Dark - S03E06 - Traps and Dopplers");
+    assert_eq!(s38.as_str(), "Season 3");
+    assert_eq!(e38.as_str(), "S03E06");
+    let (s39, e39) = extract_season_episode("Dark S03E06 1080p WEB");
+    assert_eq!(s39.as_str(), "Season 3");
+    assert_eq!(e39.as_str(), "S03E06");
+}
+
+#[test]
+fn parity_extract_content_id() {
+    assert_eq!(opt_case(extract_content_id("http://host/movie/12345.mp4")), "12345");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/abc-def-9.mp4?v=2")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movies/99887766.mkv")), "99887766");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/1234")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/1234567890123.mp4")), "1234567890123");
+    assert_eq!(opt_case(extract_content_id("http://host/series/breaking-bad/1x01.mp4")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/abcdef.mp4")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/12ab34.mp4")), "");
+    assert_eq!(opt_case(extract_content_id("https://a.b.c:8443/xyz/movie/55555555.ts?token=x")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/.mp4")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/movie/no_extension")), "");
+    assert_eq!(opt_case(extract_content_id("not a url at all")), "");
+    assert_eq!(opt_case(extract_content_id("")), "");
+    assert_eq!(opt_case(extract_content_id("movie/1234567")), "");
+    assert_eq!(opt_case(extract_content_id("http://host/path/with/movie/inside/99887766.mp4")), "99887766");
+    assert_eq!(opt_case(extract_content_id("http://host/1234567/movie/7654321.mp4")), "7654321");
+}
+
+#[test]
+fn parity_extract_country_code() {
+    assert_eq!(opt_case_str(extract_country_code("News UK [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK [720p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK [SD]")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK [HD]")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK [FHD]")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK [4K]")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK [480p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("UK: News")), "");
+    assert_eq!(opt_case_str(extract_country_code("News (UK)")), "");
+    assert_eq!(opt_case_str(extract_country_code("News UK")), "");
+    assert_eq!(opt_case_str(extract_country_code("DE Das Erste [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("es:La 1 [720p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("US|CNN [HD]")), "US");
+    assert_eq!(opt_case_str(extract_country_code("france 2 [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("Canal+ [4K]")), "");
+    assert_eq!(opt_case_str(extract_country_code("Ukraine 1 [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("no codes here")), "");
+    assert_eq!(opt_case_str(extract_country_code("")), "");
+    assert_eq!(opt_case_str(extract_country_code("IT [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("XK [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("A1 [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("1A [1080p]")), "");
+    assert_eq!(opt_case_str(extract_country_code("12 [1080p]")), "");
+}
+// ---- END GENERATED PARITY CASES ----
