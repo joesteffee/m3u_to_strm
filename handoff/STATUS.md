@@ -2,10 +2,10 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-25 — `naming` crate added and green (37/37 tests, including the 192
-generated parity fixture cases). Full suite on Tower: `bazel test //...` → "Executed 4 out of
-4 tests: 4 tests pass" (policy, media_url, pytext, naming); `bazel run //probe:probe` →
-ALL PASS.
+Last updated: 2026-12-25 — `naming` (37/37, incl. 192 generated parity cases), `config`
+(CountryRule slice, 4/4) and `playlist` (M3U parse, 13/13) added and green. Full suite on
+Tower: `bazel test //...` → "Executed 6 out of 6 tests: 6 tests pass" (policy, media_url,
+pytext, naming, config, playlist); `bazel run //probe:probe` → ALL PASS.
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -13,13 +13,15 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Four production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Six production crates are green on Tower: **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
 proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
 tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
 `py_split_lines`, `contains_ignore_ascii_case`, three unit tests mirroring `src/pytext.rs`),
-and **`naming`** (the six naming functions from `src/naming.rs` + a hand-rolled regex-engine
-subset, 37 tests including 192 generated parity fixture cases).
+**`naming`** (the six naming functions from `src/naming.rs` + a hand-rolled regex-engine
+subset, 37 tests including 192 generated parity fixture cases), **`config`** (the
+`CountryRule` + `filtered_by_country` slice of `src/config.rs` the parser needs, 4 tests),
+and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests).
 This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
@@ -87,6 +89,24 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   smoke, and the Bazel/MODULE build config. Public-repo scan clean (no hostnames / credentials;
   only a dummy `?token=x` on reserved `*.example` test domains and `127.0.0.1` loopback in the
   probe). No `._*` / log files present.
+- **`naming` committed** (fc9ac0a) — see the bullet above for the full record.
+- **`config` slice + `playlist` crates complete and green** (`rattle/config/`,
+  `rattle/playlist/`, 2026-12-25): `config` carries the minimal `src/config.rs` slice the
+  parser needs — `CountryRule` (Off/Include/Exclude; the oracle's `Default` = `Off` is built
+  explicitly since Rattle derives are unverified) + `filtered_by_country` (let-else rewritten
+  as a match). `playlist` ports `src/playlist.rs`: `Item`/`Playlist`/`is_empty`, `parse`
+  (URL-path classification, `tvg-name` py_trim + empty-skip, country filtering of live TV,
+  verbatim live entries), `movie_target`/`series_target` (delegating to `naming`). The two
+  oracle regexes are hand-rolled as `extract_quoted_attr`, mirroring the regex crate's
+  leftmost-first `captures()` semantics (empty run or unterminated value does not match; the
+  scan resumes one char later so a later occurrence can win) — covered by direct unit tests.
+  Logging is omitted (no log crate yet), so the log-only `truncate`/`log_summary` and the
+  log-only `group_title` computation are not ported; `starts_with` is a hand-rolled char
+  compare (no unverified std method assumed). 13 tests green: ports of all nine oracle
+  `#[test]` fns (if/panic style, no assert_eq! needed) + extractor/trim/whitespace/is_empty
+  coverage. Both crates built green on the first Tower build — Rattle's Rust dialect accepted
+  impl blocks, match-on-ref, tuple destructuring, `continue` inside a match arm, and
+  `is_some()` without changes.
 
 ## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
@@ -107,16 +127,25 @@ Nothing was lost, but `rattle/` had never been committed.
    tests still pass. The lower bound is PROVED, not merely tested. Doc comment and the
    UNPROVED entries below are updated.
 
-## Resume note (2026-12-25, late)
+## Resume note (2026-12-25, latest)
 
-`naming` is complete and green (37/37) and committed; the Tower build copy is in sync with the
-local `rattle/` tree. Next in order: **playlist** (item 2 below). Lessons from the naming port
-that apply to playlist: build incrementally and run `bazel test` after each part; keep tool
-output narrow (long outputs get pruned); use one small `#[test]` isolation probe per pattern
-or feature so a panic names the culprit; Rattle API quirks found so far — `panic!` args are
-format strings (`{}` is a specifier), `Inst`-style enum `Save` takes `usize`, `str` methods
-like `eq_ignore_ascii_case` take `&char` (not by value like std), bare `-> &str` returns need
-`&'static str`.
+`naming` (fc9ac0a), the `config` slice, and `playlist` are complete and green; the Tower build
+copy is in sync with the local `rattle/` tree (six crates, suite 6/6). Next in order:
+**item 4 — paths (`convert_to_emby_path`, 12 parity cases) and the rest of `config`** (env
+parsing, defaults, validation; the CountryRule slice is already ported). Lessons that carry
+forward: build incrementally and run `bazel test` after each part; keep tool output narrow
+(long outputs get pruned); use one small `#[test]` isolation probe per pattern or feature so a
+panic names the culprit; port the oracle's own unit tests first as the behavioural net. Rattle
+API quirks found so far — `panic!` args are format strings (`{}` is a specifier), `Inst`-style
+enum `Save` takes `usize`, `str` methods like `eq_ignore_ascii_case` take `&char` (not by value
+like std), bare `-> &str` returns need `&'static str`. Confirmed working without changes in
+the playlist port: impl blocks with `&self` methods, match on `&enum` with payload binding,
+tuple destructuring, `continue` inside a match arm, `is_some()`, `String::push(char)`,
+`vec![]`, struct-literal field inits, `format!` with positional args and escaped quotes.
+Tower gotcha: multiple bazel output bases live under /root/.cache/bazel (other projects are
+built there too) — when locating a test.log, match the crate's target dir (e.g. `*config_test*`)
+AND check the test names inside, or you may read a sibling project's log (hit this with a
+24-test `config::defaults_without_env` log that was not ours).
 
 ## Next (in order)
 
@@ -127,14 +156,19 @@ like `eq_ignore_ascii_case` take `&char` (not by value like std), bare `-> &str`
    move with their own later crates. The AnTT obligation is scoped honestly below (the tactics
    cannot reach string/char-class reasoning, and the oracle itself does not satisfy the
    "never \"\" / \".\" / \"..\"" clause).
-2. **playlist (M3U parse)** — only 2 simple regexes (tvg-name="...", group-title="..."),
-   hand-writable as key="value" extraction. Termination / no-OOB proof via `#[total]`.
+2. ~~playlist (M3U parse)~~ — DONE and green (13/13, 2026-12-25); see "Done" above. The two
+   regexes were hand-rolled as `extract_quoted_attr` per this item's plan. The `#[total]`
+   termination / no-OOB proof was NOT attached: the body is string/`Vec<char>` reasoning the
+   tactics cannot reach (same scoping as `media_url`/`naming`); termination/no-OOB hold by
+   construction (index strictly increases, bounded by `lines.len()`; every access guarded) and
+   are pinned by the 13 tests. Recorded under "AnTT proofs required" below.
 3. ~~pytext~~ — DONE and green (3/3, 2026-12-25). `py_trim` / `py_split_lines` /
    `contains_ignore_ascii_case` ported with one unified char scan (no ASCII fast path needed);
    the dead `strip_prefix` is omitted. The `vec![]`+`assert_eq!`-on-`Vec` question is moot: the
    tests check `.len()` plus indexed elements instead (no `vec![]` anywhere). The `#[total]`
-   termination / no-OOB proof is deferred — it folds into the playlist-parser proof below
-   (`py_split_lines` is that parser's line source).
+   termination / no-OOB proof was deferred into the playlist-parser obligation and then scoped
+   honestly with it (see "AnTT proofs required" — by construction + tests; the tactics cannot
+   reach string/`Vec<char>` reasoning).
 4. **paths, config** — path joining, env parsing + validation. (media_url is DONE.)
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
    http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
@@ -158,11 +192,17 @@ like `eq_ignore_ascii_case` take `&char` (not by value like std), bare `-> &str`
   unproved" rule the tests stay (generated parity cases + engine tests pin the actual oracle
   behaviour, including the `..` passthrough) and this entry records the clause as
   unproved / unachievable without breaking parity.
-- parser + UTF-8 checker terminate, no out-of-bounds indexing  → NOT YET. Scoped precisely:
-  "the parser" is `playlist::parse` (src/playlist.rs:47, the M3U entry parser) and "the UTF-8
-  checker" is `Utf8Stream` (src/http.rs:213-258, the incremental download validator behind the
-  "UTF-8 rejection" contract). `pytext::py_split_lines` is the parser's line source, so its
-  totality folds into the playlist proof; the pytext tests are green and pin behaviour meanwhile.
+- parser + UTF-8 checker terminate, no out-of-bounds indexing → PARTIALLY ADDRESSED, then
+  SCOPED HONESTLY for the parser (2026-12-25). "The parser" is `playlist::parse`
+  (src/playlist.rs:47) — now ported (`rattle/playlist/`, 13/13 tests). No `#[total]` is
+  attached: the body is string/`Vec<char>` reasoning the tactics cannot reach (the `media_url`
+  precedent). Termination/no-OOB hold by construction — `index` strictly increases each
+  iteration and is bounded by `lines.len()`; every access is guarded by the loop condition or
+  an explicit bounds check — and the 13 tests pin behaviour (including the trailing-entry and
+  non-EXTINF edge cases). `pytext::py_split_lines` (the line source) keeps the same scoping;
+  its tests are green meanwhile. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is
+  still NOT YET — it moves with the http crate (item 5). DESIGN.md:240-242's "loop invariants
+  for parsers" remain the route if a future AnTT version can reach string reasoning.
 
 Do not weaken a contract, add an axiom, use `proved = False`, or skip a test to get green.
 List unproved items here honestly. IO code is not proved.
@@ -182,17 +222,19 @@ List unproved items here honestly. IO code is not proved.
   sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
-  naming unit tests: 37/37 pass (`bazel test //...` → "Executed 4 out of 4 tests: 4 tests
-  pass", re-run this session; see Test commands).
-- naming: TESTED, not proved — scoping decision recorded under "AnTT proofs required" above
-  (string/char-class reasoning is out of AnTT's reach; the oracle pins the behaviour through
-  the 192 generated parity cases plus 31 hand-written engine/coverage/regression tests).
-- Port-specific proofs (sanitize, parser/UTF-8 termination): NOT YET WRITTEN. pytext is tested
-  but not yet `#[total]`; its termination / no-OOB obligation is carried by the playlist-parser
-  proof (py_split_lines is that parser's line source). Sibling DESIGN.md:307 warns "Library
-  contracts mostly missing → can't prove properties that depend on std internals", and
-  DESIGN.md:240-242 calls for "loop invariants for parsers" — so this proof will need hand-written
-  loop invariants, not just the auto tactic.
+  naming unit tests: 37/37 pass; config: 4/4; playlist: 13/13 (`bazel test //...` → "Executed
+  6 out of 6 tests: 6 tests pass", re-run this session; see Test commands).
+- naming/config/playlist: TESTED, not proved — scoping decisions recorded under "AnTT proofs
+  required" above (string/char-class reasoning is out of AnTT's reach; the oracle pins the
+  behaviour through the 192 generated parity cases plus hand-written engine/coverage/regression
+  and parser tests).
+- Port-specific proofs (sanitize, parser/UTF-8 termination): SCOPED HONESTLY, not AnTT targets
+  (see "AnTT proofs required" above — the sanitize clause is unachievable without breaking
+  parity; parser termination/no-OOB holds by construction + 13 tests; Utf8Stream is pending
+  the http crate). Sibling DESIGN.md:307 warns "Library contracts mostly missing → can't prove
+  properties that depend on std internals", and DESIGN.md:240-242 calls for "loop invariants
+  for parsers" — hand-written loop invariants, not just the auto tactic, are the route if a
+  future AnTT version can reach string reasoning.
 
 ## Regressions
 
@@ -206,15 +248,17 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy media_url pytext naming | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar czf - policy media_url pytext naming config playlist | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 4 out of 4 tests: 4 tests pass" (policy 6, media_url 9, pytext 3, naming 37).
+  → "Executed 6 out of 6 tests: 6 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  config 4, playlist 13).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
-  re-proves the next_wait bounds and the orphan guard. naming's per-test log: locate with
-  `find /root/.cache/bazel -name test.log -path *naming* | head -1` (the hash path changes
-  between workspace resets; hardcoded paths go stale).
+  re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
+  `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
+  bazel output bases exist (other projects build on this tower), so verify the log's test
+  names are actually ours before trusting a count.
 - Naming generator (re-run after editing `src/naming.rs` or `tests/fixtures/parity.json`):
   `python3 rattle/naming/tools/gen_parity.py` — extracts all 18 patterns verbatim and all 192
   naming fixture cases into the two marker-delimited generated sections of

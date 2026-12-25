@@ -1,0 +1,112 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Country-code policy for live TV — the minimal slice of `src/config.rs`
+//! (Rust oracle, v2.2.0) that the playlist parser consumes: the `CountryRule`
+//! policy and the `filtered_by_country` predicate. The rest of the config
+//! module (env parsing, defaults, validation, `Config::country_rule`) moves
+//! with the full config crate in a later increment.
+//!
+//! Behaviour is pinned by the unit tests below plus the
+//! `country_codes_filter_only_live_tv` case in the `playlist` crate (a port
+//! of the oracle's own test).
+
+use naming::extract_country_code;
+
+/// Country-code policy for live TV: include wins over exclude, off when
+/// neither is set. (The oracle derives `Default` = `Off`; the port builds
+/// the variant explicitly because Rattle derives are unverified here.)
+pub enum CountryRule {
+    Off,
+    Include(Vec<String>),
+    Exclude(Vec<String>),
+}
+
+/// Whether a live channel is hidden by the country-code policy.
+///
+/// Names without a leading `XX|` are never filtered, whichever mode is
+/// active. Port of `src/config.rs:102` (let-else rewritten as a match —
+/// let-else is unverified in Rattle).
+pub fn filtered_by_country(tvg_name: &str, rule: &CountryRule) -> bool {
+    let code = extract_country_code(tvg_name);
+    match code {
+        None => false,
+        Some(code) => match rule {
+            CountryRule::Off => false,
+            CountryRule::Include(codes) => {
+                // !codes.iter().any(|allowed| allowed == code)
+                let mut found = false;
+                let mut i = 0usize;
+                while i < codes.len() && !found {
+                    if codes[i].as_str() == code {
+                        found = true;
+                    }
+                    i += 1;
+                }
+                !found
+            }
+            CountryRule::Exclude(codes) => {
+                // codes.iter().any(|blocked| blocked == code)
+                let mut i = 0usize;
+                while i < codes.len() {
+                    if codes[i].as_str() == code {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+        },
+    }
+}
+
+#[test]
+fn off_rule_never_filters() {
+    if filtered_by_country("US|News", &CountryRule::Off) {
+        panic!("Off rule must never filter");
+    }
+    if filtered_by_country("DE|Sports", &CountryRule::Off) {
+        panic!("Off rule must never filter");
+    }
+}
+
+#[test]
+fn exclude_rule_filters_listed_codes() {
+    let rule = CountryRule::Exclude(vec!["US".to_string()]);
+    if !filtered_by_country("US|News", &rule) {
+        panic!("US|News should be filtered under Exclude([US])");
+    }
+    if filtered_by_country("DE|News", &rule) {
+        panic!("DE|News must not be filtered under Exclude([US])");
+    }
+    if filtered_by_country("News", &rule) {
+        panic!("a name without XX| must never be filtered");
+    }
+}
+
+#[test]
+fn include_rule_filters_unlisted_codes() {
+    let rule = CountryRule::Include(vec!["US".to_string()]);
+    if filtered_by_country("US|News", &rule) {
+        panic!("US|News must pass under Include([US])");
+    }
+    if !filtered_by_country("DE|News", &rule) {
+        panic!("DE|News should be filtered under Include([US])");
+    }
+    if filtered_by_country("News", &rule) {
+        panic!("a name without XX| must never be filtered");
+    }
+}
+
+#[test]
+fn empty_lists_behave_as_the_oracle_logic_does() {
+    // Include([]) filters every coded name; Exclude([]) filters none.
+    let inc = CountryRule::Include(vec![]);
+    if !filtered_by_country("US|News", &inc) {
+        panic!("Include([]) should filter US|News");
+    }
+    let exc = CountryRule::Exclude(vec![]);
+    if filtered_by_country("US|News", &exc) {
+        panic!("Exclude([]) should not filter US|News");
+    }
+}

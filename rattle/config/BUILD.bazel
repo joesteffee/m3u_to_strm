@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Country-code policy for live TV: the minimal slice of src/config.rs the
+# playlist parser needs (CountryRule + filtered_by_country). The rest of the
+# config module (env parsing, defaults, validation, Config::country_rule)
+# lands with the config crate itself in a later increment.
+rattle_library(
+    name = "config",
+    deps = [
+        "@rattle//library/std",
+        "//naming",
+    ],
+)
+
+rattle_test(
+    name = "config_test",
+    size = "small",
+    crate = ":config",
+)

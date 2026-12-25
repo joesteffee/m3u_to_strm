@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# M3U playlist parser: port of src/playlist.rs. The two oracle regexes
+# (tvg-name="([^"]+)" and group-title="([^"]+)") are hand-rolled as
+# key="value" extraction per handoff/STATUS.md, mirroring the regex crate's
+# leftmost-first captures() semantics. Logging is omitted (no log crate yet;
+# log wording is pinned by a later crate), so the log-only helpers
+# (truncate, log_summary) are not ported.
+rattle_library(
+    name = "playlist",
+    deps = [
+        "@rattle//library/std",
+        "//pytext",
+        "//naming",
+        "//config",
+    ],
+)
+
+rattle_test(
+    name = "playlist_test",
+    size = "small",
+    crate = ":playlist",
+)

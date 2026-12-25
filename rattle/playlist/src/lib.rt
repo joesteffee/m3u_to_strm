@@ -1,0 +1,473 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Playlist parsing: turn `#EXTINF` lines into movies, series episodes, and
+//! live TV channels.
+//!
+//! Ported from `src/playlist.rs` (Rust oracle, v2.2.0). Classification is by
+//! URL path, which is what the original did after group-title guessing proved
+//! unreliable: a line whose URL contains `/movie/` is a movie, `/series/` is
+//! an episode, anything else is a live channel — whatever its `group-title`
+//! says.
+//!
+//! The two oracle regexes — `tvg-name="([^"]+)"` and `group-title="([^"]+)"`
+//! — are hand-rolled below as `extract_quoted_attr`, mirroring the regex
+//! crate's leftmost-first `captures()` semantics (see its doc comment and
+//! the direct unit tests). Per handoff/STATUS.md this was the plan for the
+//! crate: the patterns are trivial key="value" lookups, not engine patterns.
+//!
+//! Logging is omitted (the `log` module is pinned by a later crate), so the
+//! log-only helpers `truncate` and `log_summary` are not ported, and the
+//! oracle's `group_title` (computed only to be logged) is dropped. The
+//! oracle's `#[derive(...)]` clauses are dropped too — Rattle derives are
+//! unverified here — and the tests compare fields instead of whole structs.
+//!
+//! Proof scoping (same convention as `media_url`/`naming`): `parse` is the
+//! BRIEF's "the parser" for the termination / no-out-of-bounds obligation.
+//! No `#[total]` is attached — the body is string/`Vec<char>` reasoning the
+//! AnTT tactics cannot reach. Termination and no-OOB hold by construction:
+//! `index` strictly increases each iteration and is bounded by
+//! `lines.len()`, and every access is guarded by the loop condition or an
+//! explicit bounds check. Behaviour is pinned by the 13 unit tests below
+//! (ports of all nine oracle tests plus direct coverage of the
+//! hand-rolled attribute extractor).
+
+use config::filtered_by_country;
+use config::CountryRule;
+use pytext::contains_ignore_ascii_case;
+use pytext::py_split_lines;
+use pytext::py_trim;
+
+pub struct Item {
+    pub tvg_name: String,
+    pub url: String,
+}
+
+pub struct Playlist {
+    pub movies: Vec<Item>,
+    pub series: Vec<Item>,
+    /// Live TV lines are kept verbatim (`#EXTINF...` + URL) and written back
+    /// out as one playlist.
+    pub live_tv: Vec<String>,
+    pub extinf_count: usize,
+    pub no_tvg_name_count: usize,
+    pub filtered_live_count: usize,
+}
+
+impl Playlist {
+    pub fn is_empty(&self) -> bool {
+        self.movies.len() == 0 && self.series.len() == 0 && self.live_tv.len() == 0
+    }
+}
+
+/// Character-wise `line.starts_with(prefix)` — hand-rolled so the crate does
+/// not depend on an unverified std method.
+fn starts_with(line: &str, prefix: &str) -> bool {
+    let lc: std::vec::Vec<char> = line.chars().collect();
+    let pc: std::vec::Vec<char> = prefix.chars().collect();
+    if pc.len() > lc.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < pc.len() && ok {
+        if lc[i] != pc[i] {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+
+/// The captured value of `key="..."`, reproducing the regex crate's
+/// `captures()` for the oracle patterns `tvg-name="([^"]+)"` and
+/// `group-title="([^"]+)"`:
+///
+/// * leftmost-first: the first occurrence of `key="` whose captured run is
+///   non-empty wins;
+/// * the capture `[^"]+` runs to the next `"` and must be non-empty — an
+///   empty run (`key=""`) or an unterminated value does not match, and the
+///   scan resumes one character later, so a later occurrence can still win;
+/// * a value with no closing quote anywhere does not match.
+fn extract_quoted_attr(line: &str, key: &str) -> Option<String> {
+    let cs: std::vec::Vec<char> = line.chars().collect();
+    let kc: std::vec::Vec<char> = key.chars().collect();
+    let mut needle: std::vec::Vec<char> = std::vec![];
+    let mut i = 0usize;
+    while i < kc.len() {
+        needle.push(kc[i]);
+        i += 1;
+    }
+    needle.push('=');
+    needle.push('"');
+    let n = needle.len();
+    let mut start = 0usize;
+    while start + n <= cs.len() {
+        let mut j = 0usize;
+        let mut matched = true;
+        while j < n && matched {
+            if cs[start + j] != needle[j] {
+                matched = false;
+            }
+            j += 1;
+        }
+        if matched {
+            let mut k = start + n;
+            while k < cs.len() && cs[k] != '"' {
+                k += 1;
+            }
+            if k > start + n && k < cs.len() {
+                // non-empty capture, closing quote present
+                let mut out = String::new();
+                let mut m = start + n;
+                while m < k {
+                    out.push(cs[m]);
+                    m += 1;
+                }
+                return Some(out);
+            }
+        }
+        start += 1;
+    }
+    None
+}
+
+pub fn parse(playlist_text: &str, rule: &CountryRule) -> Playlist {
+    let lines = py_split_lines(playlist_text);
+    let mut out = Playlist {
+        movies: std::vec![],
+        series: std::vec![],
+        live_tv: std::vec![],
+        extinf_count: 0,
+        no_tvg_name_count: 0,
+        filtered_live_count: 0,
+    };
+
+    let mut index = 0usize;
+    while index < lines.len() {
+        let info = lines[index];
+        if !starts_with(info, "#EXTINF") {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        // The oracle used lines.get(index).copied().unwrap_or(""); the
+        // bounds check below is the same thing without Option plumbing.
+        let url: &str = if index < lines.len() {
+            lines[index]
+        } else {
+            ""
+        };
+        index += 1;
+        out.extinf_count += 1;
+
+        let tvg_raw = extract_quoted_attr(info, "tvg-name");
+        let tvg_name: String = match tvg_raw {
+            None => {
+                out.no_tvg_name_count += 1;
+                continue;
+            }
+            Some(raw) => py_trim(raw.as_str()).to_string(),
+        };
+        if tvg_name.len() == 0 {
+            out.no_tvg_name_count += 1;
+            continue;
+        }
+
+        if contains_ignore_ascii_case(url, "/movie/") {
+            out.movies.push(Item {
+                tvg_name: tvg_name,
+                url: url.to_string(),
+            });
+        } else if contains_ignore_ascii_case(url, "/series/") {
+            out.series.push(Item {
+                tvg_name: tvg_name,
+                url: url.to_string(),
+            });
+        } else if filtered_by_country(&tvg_name, rule) {
+            out.filtered_live_count += 1;
+        } else {
+            out.live_tv.push(format!("{}\n{}", info, url));
+        }
+    }
+
+    out
+}
+
+/// Movie folder names are computed once per item, so the whole playlist can
+/// be parsed in parallel.
+pub fn movie_target(tvg_name: &str) -> String {
+    naming::parse_movie_name(tvg_name)
+}
+
+/// Series folder name plus the `Season NN` subdirectory.
+pub fn series_target(tvg_name: &str) -> (String, String) {
+    let (season, _episode) = naming::extract_season_episode(tvg_name);
+    (naming::parse_series_name(tvg_name), season)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: ports of the nine #[test] fns in src/playlist.rs (assert_eq!/assert!
+// rewritten in the if/panic style the other Rattle crates use), plus direct
+// coverage for the hand-rolled attribute extractor and Playlist::is_empty.
+// ---------------------------------------------------------------------------
+
+fn entry(name: &str, _url: &str, group: Option<&str>) -> String {
+    match group {
+        Some(g) => format!(
+            "#EXTINF:-1 tvg-name=\"{}\" group-title=\"{}\",{}",
+            name, g, name
+        ),
+        None => format!("#EXTINF:-1 tvg-name=\"{}\",{}", name, name),
+    }
+}
+
+#[test]
+fn classification_uses_the_url_not_the_group_title() {
+    let text = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        entry("Movie One", "http://h/movie/1.mp4", Some("Movies")),
+        "http://host/movie/1.mp4",
+        entry("Show One", "http://h/series/1.mkv", Some("Series")),
+        "http://host/series/1.mkv",
+        entry("US|News", "http://h/live/1.ts", Some("News")),
+        "http://host/live/1.ts"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.movies.len() != 1 {
+        panic!("expected 1 movie");
+    }
+    if playlist.series.len() != 1 {
+        panic!("expected 1 series");
+    }
+    if playlist.live_tv.len() != 1 {
+        panic!("expected 1 live_tv entry");
+    }
+    if playlist.extinf_count != 3 {
+        panic!("expected extinf_count 3");
+    }
+}
+
+#[test]
+fn a_movie_group_with_a_live_url_is_still_live_tv() {
+    let text = format!(
+        "{}\n{}",
+        entry("Channel", "http://host/live/1.ts", Some("Movies")),
+        "http://host/live/1.ts"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.movies.len() != 0 {
+        panic!("a movie group title must not classify a live URL as a movie");
+    }
+    if playlist.live_tv.len() != 1 {
+        panic!("expected 1 live_tv entry");
+    }
+}
+
+#[test]
+fn url_matching_ignores_case() {
+    let text = format!(
+        "{}\n{}\n{}\n{}",
+        entry("A", "http://h/MOVIE/1.mp4", None),
+        "http://h/MOVIE/1.mp4",
+        entry("B", "http://h/Series/1.mkv", None),
+        "http://h/Series/1.mkv"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.movies.len() != 1 {
+        panic!("expected 1 movie (uppercase URL)");
+    }
+    if playlist.series.len() != 1 {
+        panic!("expected 1 series (uppercase URL)");
+    }
+}
+
+#[test]
+fn entries_without_a_name_are_counted_and_skipped() {
+    let text = format!(
+        "#EXTINF:-1 tvg-id=\"x\",No Name\n{}",
+        "http://host/movie/1.mp4"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.no_tvg_name_count != 1 {
+        panic!("expected no_tvg_name_count 1");
+    }
+    if playlist.extinf_count != 1 {
+        panic!("expected extinf_count 1");
+    }
+    if playlist.movies.len() != 0 {
+        panic!("expected no movies");
+    }
+}
+
+#[test]
+fn an_empty_name_is_skipped() {
+    let text = format!(
+        "{}\n{}",
+        "#EXTINF:-1 tvg-name=\"\",Nothing",
+        "http://host/movie/1.mp4"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.no_tvg_name_count != 1 {
+        panic!("expected no_tvg_name_count 1");
+    }
+}
+
+#[test]
+fn country_codes_filter_only_live_tv() {
+    let rule = CountryRule::Exclude(vec!["US".to_string()]);
+    let text = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        entry("US|News", "http://h/live/1.ts", None),
+        "http://h/live/1.ts",
+        entry("DE|News", "http://h/live/2.ts", None),
+        "http://h/live/2.ts",
+        entry("US|Movie", "http://h/movie/1.mp4", None),
+        "http://h/movie/1.mp4"
+    );
+    let playlist = parse(&text, &rule);
+    if playlist.live_tv.len() != 1 {
+        panic!("expected exactly 1 live_tv entry");
+    }
+    let expected = format!("#EXTINF:-1 tvg-name=\"DE|News\",DE|News\nhttp://h/live/2.ts");
+    if playlist.live_tv[0] != expected {
+        panic!("live_tv should keep the DE|News entry verbatim");
+    }
+    if playlist.filtered_live_count != 1 {
+        panic!("expected filtered_live_count 1");
+    }
+    if playlist.movies.len() != 1 {
+        panic!("country rules must not touch movie URLs");
+    }
+}
+
+#[test]
+fn live_entries_keep_the_raw_info_line_and_url() {
+    let info = entry("Channel", "http://h/live/1.ts", None);
+    let playlist = parse(&format!("{}\nhttp://h/live/1.ts", info), &CountryRule::Off);
+    if playlist.live_tv.len() != 1 {
+        panic!("expected 1 live_tv entry");
+    }
+    let expected = format!("{}\nhttp://h/live/1.ts", info);
+    if playlist.live_tv[0] != expected {
+        panic!("live entry should be the raw info line + newline + url");
+    }
+}
+
+#[test]
+fn a_trailing_entry_without_a_url_is_still_counted() {
+    let info = entry("Channel", "http://h/live/1.ts", None);
+    let playlist = parse(&info, &CountryRule::Off);
+    if playlist.extinf_count != 1 {
+        panic!("expected extinf_count 1");
+    }
+    if playlist.live_tv.len() != 1 {
+        panic!("expected 1 live_tv entry");
+    }
+    let expected = format!("{}\n", info);
+    if playlist.live_tv[0] != expected {
+        panic!("live entry should be info + newline + empty url");
+    }
+}
+
+#[test]
+fn non_extinf_lines_are_ignored() {
+    let text = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n{}\n{}",
+        entry("A", "http://h/movie/1", None),
+        "http://h/movie/1"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.extinf_count != 1 {
+        panic!("expected extinf_count 1");
+    }
+}
+
+#[test]
+fn quoted_attr_extraction_matches_regex_captures_semantics() {
+    // happy path
+    let a = extract_quoted_attr("#EXTINF:-1 tvg-name=\"Big Buck Bunny\",x", "tvg-name");
+    let a_str: String = match a {
+        None => panic!("tvg-name should be captured"),
+        Some(v) => v,
+    };
+    if a_str != "Big Buck Bunny".to_string() {
+        panic!("tvg-name capture should be the value between the quotes");
+    }
+    // empty run does not match: [^"]+ needs one character
+    if extract_quoted_attr("#EXTINF tvg-name=\"\",x", "tvg-name").is_some() {
+        panic!("an empty tvg-name value must not match");
+    }
+    // unterminated value does not match: the closing quote is required
+    if extract_quoted_attr("#EXTINF tvg-name=\"abc", "tvg-name").is_some() {
+        panic!("an unterminated value must not match");
+    }
+    // leftmost-first with resume: an empty first occurrence, a later real one wins
+    let b = extract_quoted_attr("tvg-name=\"\" tvg-name=\"later\"", "tvg-name");
+    let b_str: String = match b {
+        None => panic!("the later tvg-name should be captured"),
+        Some(v) => v,
+    };
+    if b_str != "later".to_string() {
+        panic!("the later tvg-name should be captured");
+    }
+    // group-title key works the same, inner punctuation preserved
+    let c = extract_quoted_attr("#EXTINF:-1 group-title=\"Movies, Action\",x", "group-title");
+    let c_str: String = match c {
+        None => panic!("group-title should be captured"),
+        Some(v) => v,
+    };
+    if c_str != "Movies, Action".to_string() {
+        panic!("group-title capture should keep inner punctuation");
+    }
+    // a value stops at the first quote
+    let d = extract_quoted_attr("tvg-name=\"ab\"cd", "tvg-name");
+    let d_str: String = match d {
+        None => panic!("ab should be captured"),
+        Some(v) => v,
+    };
+    if d_str != "ab".to_string() {
+        panic!("the capture should stop at the first quote");
+    }
+}
+
+#[test]
+fn tvg_name_values_are_py_trimmed() {
+    let text = format!(
+        "#EXTINF:-1 tvg-name=\"  Padded  \",x\n{}",
+        "http://h/movie/1.mp4"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.movies.len() != 1 {
+        panic!("a padded name should still classify");
+    }
+    if playlist.movies[0].tvg_name != "Padded".to_string() {
+        panic!("the stored tvg_name should be py_trim-ed");
+    }
+}
+
+#[test]
+fn a_whitespace_only_tvg_name_is_skipped() {
+    let text = format!(
+        "#EXTINF:-1 tvg-name=\"   \",x\n{}",
+        "http://h/movie/1.mp4"
+    );
+    let playlist = parse(&text, &CountryRule::Off);
+    if playlist.no_tvg_name_count != 1 {
+        panic!("a whitespace-only name should count as missing");
+    }
+    if playlist.extinf_count != 1 {
+        panic!("the entry should still be counted");
+    }
+}
+
+#[test]
+fn empty_input_gives_an_empty_playlist() {
+    let p = parse("", &CountryRule::Off);
+    if !p.is_empty() {
+        panic!("an empty playlist should be empty");
+    }
+    if p.extinf_count != 0 {
+        panic!("no EXTINF lines should be counted");
+    }
+}
