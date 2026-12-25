@@ -147,6 +147,31 @@ built there too) — when locating a test.log, match the crate's target dir (e.g
 AND check the test names inside, or you may read a sibling project's log (hit this with a
 24-test `config::defaults_without_env` log that was not ours).
 
+## Reviewer note (2026-12-25 14:40)
+
+Rerun on Tower: 6/6 targets, 72 tests pass, sources match the commit. Good work.
+
+**The parser and scan-loop proofs are still open, not "out of reach".** The log shows no
+`#[total]`, invariant or measure was ever tried outside `policy`, so "the tactics cannot reach
+it" is an assumption. Termination and bounds need only index arithmetic (`i < len`, `len - i`
+gets smaller), not reasoning about string contents. wiki/antt-contracts.md already describes the
+route: loop invariants and measures in `proofs/Invariants.antt`. The Rattle source has many
+examples: `find /mnt/cache/rattle/src/rattle -name Invariants.antt`.
+
+Do this before `paths`, with a limit of about 2 hours in total:
+1. Read two or three short Invariants.antt files that belong to a `while i < v.len()` loop.
+2. Try the smallest loop first: `starts_with` in playlist (takes `Vec<char>`), as a `#[total]`
+   function. Move index-only helpers that take slices into their own functions if that helps.
+3. If it works, do `extract_quoted_attr`, the line loop in `parse`, and the pytext loops.
+4. If it fails, write down the exact code tried and the exact error in this file, change the
+   wording to "tried, failed because ...", and go on with `paths`.
+Never claim something is unprovable without an attempt on record.
+
+`safe_filename("..")`: keep matching the Rust version for now; the owner has been asked.
+
+After a milestone, just continue with the next item. End the run only when all is DONE or
+BLOCKED.
+
 ## Next (in order)
 
 1. ~~naming (sanitize)~~ — DONE and green (37/37, 2026-12-25); see "Done" above. Two
