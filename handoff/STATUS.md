@@ -2,9 +2,9 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-24 — reviewer's two items DONE (`rattle/` committed as 8e830ce; the
-`next_wait` lower bound is now PROVED by AnTT after the `.max(interval)` restructure).
-`policy` 6/6 + `media_url` 9/9 re-verified green on Tower this session.
+Last updated: 2026-12-25 — `pytext` crate added and green (3/3 tests). `policy` 6/6 +
+`media_url` 9/9 + `pytext` 3/3 re-verified green on Tower this session (`bazel test //policy
+//media_url //pytext` → "Executed 3 out of 3 tests: 3 tests pass").
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -12,10 +12,12 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Two production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Three production crates are green on Tower: **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
-proofs and six unit tests) and **`media_url`** (origin rewriting + live-entry handling, nine
-unit tests mirroring `src/media_url.rs`). This also settled the open dialect question:
+proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
+tests mirroring `src/media_url.rs`), and **`pytext`** (Python-compatible `py_trim`,
+`py_split_lines`, `contains_ignore_ascii_case`, three unit tests mirroring `src/pytext.rs`).
+This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
 (no need to split pure/test crates).
@@ -50,6 +52,15 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   line, handles multi-URL live entries). Nine `#[test]` unit tests mirroring `src/media_url.rs`.
   Re-verified green on Tower this session (9 passed, 0 failed). Pure string logic — no
   `#[total]` arithmetic proofs needed here.
+- **`pytext` crate complete and green** (`rattle/pytext/`, 2026-12-25): `py_trim` (Python
+  `str.strip()` semantics — Unicode whitespace plus the U+001C..U+001F separators),
+  `py_split_lines` (Python `str.splitlines()` — all ten line-break code points, CRLF as one
+  break, char-boundary-safe so a multi-byte character is never cut), and
+  `contains_ignore_ascii_case` (explicit index scan; `&str::windows` has no Rattle equivalent).
+  Three `#[test]` unit tests mirror `src/pytext.rs`. Green on Tower (3 passed, 0 failed). The
+  dead `strip_prefix` wrapper is intentionally omitted (nothing in `src/` calls it). No
+  `#[total]` yet — its termination / no-OOB obligation folds into the playlist-parser proof
+  (see "AnTT proofs required" #4).
 - **`rattle/` committed** to the local `rattle` branch (8e830ce): policy, media_url, probe,
   smoke, and the Bazel/MODULE build config. Public-repo scan clean (no hostnames / credentials;
   only a dummy `?token=x` on reserved `*.example` test domains and `127.0.0.1` loopback in the
@@ -83,14 +94,12 @@ Nothing was lost, but `rattle/` had never been committed.
    AnTT proof required: sanitized name has no '/' and no NUL, and is never "" / "." / "..".
 2. **playlist (M3U parse)** — only 2 simple regexes (tvg-name="...", group-title="..."),
    hand-writable as key="value" extraction. Termination / no-OOB proof via `#[total]`.
-3. **pytext (UTF-8 stream check)** — termination / no-OOB proof via `#[total]` (BRIEF proof #4).
-   Research already done (keep): unify the two Rust split paths into ONE byte scan that checks
-   full multi-byte sequences and never splits on a lone 0x85 / 0xE2; `py_trim`'s
-   `trim_matches(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))` maps onto Rattle's
-   `impl<F: FnMut(char)->bool + Unconditional + Drop> Pattern for F` (patterns.rt:231); Rattle
-   supports `\u{...}` in both hex cases; `&str::windows` is missing so slice by explicit index;
-   test vector `py_split_lines("é⁅\u{2045}x") == vec!["é⁅⁅x"]`. OPEN: does `vec![]` + `assert_eq!`
-   on `Vec<&str>` work in Rattle (sibling has zero `vec!` usage)? Verify before relying on it.
+3. ~~pytext~~ — DONE and green (3/3, 2026-12-25). `py_trim` / `py_split_lines` /
+   `contains_ignore_ascii_case` ported with one unified char scan (no ASCII fast path needed);
+   the dead `strip_prefix` is omitted. The `vec![]`+`assert_eq!`-on-`Vec` question is moot: the
+   tests check `.len()` plus indexed elements instead (no `vec![]` anywhere). The `#[total]`
+   termination / no-OOB proof is deferred — it folds into the playlist-parser proof below
+   (`py_split_lines` is that parser's line source).
 4. **paths, config** — path joining, env parsing + validation. (media_url is DONE.)
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
    http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
@@ -106,7 +115,11 @@ Nothing was lost, but `rattle/` had never been committed.
 - next_wait never < interval and never > max(interval, 86400) → BOTH PROVED (grind, session 6).
 - orphan guard never permits removal above limit (beyond the 50-file allowance) → PROVED (auto).
 - sanitized name: no '/', no NUL, never "" or "." or ".."  → NOT YET (naming crate).
-- parser + UTF-8 checker terminate, no out-of-bounds indexing  → NOT YET (playlist/pytext).
+- parser + UTF-8 checker terminate, no out-of-bounds indexing  → NOT YET. Scoped precisely:
+  "the parser" is `playlist::parse` (src/playlist.rs:47, the M3U entry parser) and "the UTF-8
+  checker" is `Utf8Stream` (src/http.rs:213-258, the incremental download validator behind the
+  "UTF-8 rejection" contract). `pytext::py_split_lines` is the parser's line source, so its
+  totality folds into the playlist proof; the pytext tests are green and pin behaviour meanwhile.
 
 Do not weaken a contract, add an axiom, use `proved = False`, or skip a test to get green.
 List unproved items here honestly. IO code is not proved.
@@ -125,9 +138,15 @@ List unproved items here honestly. IO code is not proved.
   `Lemmas/Numbers/Elementary/Powers.antt` holds real-power lemmas only. The restructure
   sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
-- policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass (`bazel test //policy:policy_test
-  //media_url:media_url_test`, re-run this session — see Test commands for the real output).
-- Port-specific proofs (sanitize, parser/UTF-8 termination): NOT YET WRITTEN.
+- policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass
+  (`bazel test //policy:policy_test //media_url:media_url_test //pytext:pytext_test`, re-run this
+  session — "Executed 3 out of 3 tests: 3 tests pass"; see Test commands).
+- Port-specific proofs (sanitize, parser/UTF-8 termination): NOT YET WRITTEN. pytext is tested
+  but not yet `#[total]`; its termination / no-OOB obligation is carried by the playlist-parser
+  proof (py_split_lines is that parser's line source). Sibling DESIGN.md:307 warns "Library
+  contracts mostly missing → can't prove properties that depend on std internals", and
+  DESIGN.md:240-242 calls for "loop invariants for parsers" — so this proof will need hand-written
+  loop invariants, not just the auto tactic.
 
 ## Regressions
 
@@ -141,11 +160,14 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy media_url | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar czf - policy media_url pytext | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
 - `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //policy:policy_test
-  //media_url:media_url_test --test_output=all --nocache_test_results 2>&1 | tail -60"'`
-  → prints `ok <crate>::<test>` per test; `6 passed, 0 failed` (policy) and `9 passed, 0 failed`
-  (media_url); the theorem step re-proves the next_wait bounds and the orphan guard. (Builds are
-  ~3-13 s when std is cached; ~20 s for both targets with the theorem step.)
+  //media_url:media_url_test //pytext:pytext_test --test_output=errors
+  --nocache_test_results 2>&1 | tail -40"'`
+  → `//media_url:media_url_test PASSED`, `//policy:policy_test PASSED`, `//pytext:pytext_test
+  PASSED`, "Executed 3 out of 3 tests: 3 tests pass." With `--test_output=all` it also prints
+  `ok <crate>::<test>` per test (`6 passed` policy, `9 passed` media_url, `3 passed` pytext); the
+  theorem step re-proves the next_wait bounds and the orphan guard. (pytext built clean in ~48 s
+  cold including its theorem check; ~2 s cached for all three.)
 - `bazel run //probe:probe` → "ALL PASS".

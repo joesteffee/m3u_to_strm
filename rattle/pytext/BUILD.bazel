@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Python text semantics (str.strip / str.splitlines) ported from src/pytext.rs.
+# The termination / no-out-of-bounds proofs (BRIEF proof 4) are listed as
+# pending in handoff/STATUS.md; the unit tests mirror the Rust oracle's tests
+# in src/pytext.rs.
+rattle_library(
+    name = "pytext",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "pytext_test",
+    size = "small",
+    crate = ":pytext",
+)

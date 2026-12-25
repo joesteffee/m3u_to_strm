@@ -1,0 +1,254 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Python-compatible text helpers — ported from src/pytext.rs.
+//!
+//! These reproduce CPython 3's `str.strip()` / `str.splitlines()` boundary
+//! semantics and an ASCII-case-insensitive substring search, because the M3U
+//! playlist and the Emby names they normalise were processed with Python.
+//!
+//! `py_split_lines` walks the string by `char`, not by byte, so a multi-byte
+//! character is never cut in half. U+2045 encodes as E2 81 85, whose trailing
+//! 0x85 byte would otherwise look like the NEL line break, and the same trap
+//! exists for any character whose UTF-8 tail contains 0x85 or 0xE2. The Rust
+//! oracle splits ASCII and non-ASCII input on two different code paths; this
+//! port unifies them into the single char scan, which is equivalent and always
+//! lands on a character boundary.
+//!
+//! This is one of the BRIEF's required proof targets (proof #4: the text scan
+//! must terminate and never index out of bounds). The char-boundary slicing
+//! needs the same reasoning the tactics cannot reach for `media_url`, so the
+//! crate carries no `#[total]` yet and is listed as unproved in STATUS.md;
+//! correctness is pinned by the unit tests, which are the Rust oracle's own
+//! tests from src/pytext.rs.
+
+/// Is `c` stripped by Python's `str.strip()`?
+///
+/// Python strips Unicode whitespace plus the four information separators
+/// U+001C..U+001F, which Rust's `char::is_whitespace` does not cover. Written
+/// as an equality chain rather than a range so only `char` equality is needed.
+fn is_trimmable(c: char) -> bool {
+    if c.is_whitespace() {
+        return true;
+    }
+    if c == '\u{1c}' || c == '\u{1d}' || c == '\u{1e}' || c == '\u{1f}' {
+        return true;
+    }
+    return false;
+}
+
+/// Trim both ends of `s` the way Python's `str.strip()` does.
+///
+/// Returns a slice of the input, so no allocation. If every character is
+/// trimmable the result is empty.
+pub fn py_trim(s: &str) -> &str {
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut byte_index = 0usize;
+    let mut found = false;
+    for c in s.chars() {
+        let len = c.len_utf8();
+        if !is_trimmable(c) {
+            if !found {
+                start = byte_index;
+                found = true;
+            }
+            end = byte_index + len;
+        }
+        byte_index += len;
+    }
+    if !found {
+        return "";
+    }
+    &s[start..end]
+}
+
+/// Is `c` a line break for Python's `str.splitlines()`?
+///
+/// The ten code points CPython treats as line boundaries: LF, CR, vertical tab,
+/// form feed, the three information separators, NEL, and the Unicode line and
+/// paragraph separators.
+fn is_line_break(c: char) -> bool {
+    c == '\n'
+        || c == '\r'
+        || c == '\u{b}'
+        || c == '\u{c}'
+        || c == '\u{1c}'
+        || c == '\u{1d}'
+        || c == '\u{1e}'
+        || c == '\u{85}'
+        || c == '\u{2028}'
+        || c == '\u{2029}'
+}
+
+/// Split `s` into lines the way Python's `str.splitlines()` does.
+///
+/// One char scan, so multi-byte characters are never cut in half. CRLF counts
+/// as a single break, and a trailing break does not produce a final empty line.
+pub fn py_split_lines(s: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut byte_index = 0usize;
+    let mut prev_was_cr = false;
+    for c in s.chars() {
+        let len = c.len_utf8();
+        let was_cr = prev_was_cr;
+        prev_was_cr = false;
+        if was_cr && c == '\n' {
+            // The '\n' completes a CRLF pair; the line was already cut at the
+            // '\r', so just move the start past the '\n'.
+            start = byte_index + len;
+        } else if is_line_break(c) {
+            if c == '\r' {
+                prev_was_cr = true;
+            }
+            lines.push(&s[start..byte_index]);
+            start = byte_index + len;
+        }
+        byte_index += len;
+    }
+    if start < s.len() {
+        lines.push(&s[start..]);
+    }
+    lines
+}
+
+/// Fold one ASCII byte to lower case ('A'..='Z' becomes 'a'..='z'); every other
+/// byte passes through. Only ASCII is folded, matching the ASCII-only contract
+/// of `contains_ignore_ascii_case`.
+fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        return b + 32;
+    }
+    return b;
+}
+
+/// ASCII-case-insensitive equality of two bytes.
+fn ascii_case_eq(a: u8, b: u8) -> bool {
+    ascii_lower(a) == ascii_lower(b)
+}
+
+/// Does `hay` contain `needle`, ignoring ASCII case?
+///
+/// An explicit index scan: Rust's `str::windows` has no Rattle equivalent, and
+/// this keeps every index in bounds by construction. The outer loop only runs
+/// while a full `needle` fits in what is left, and the inner loop only reads
+/// `needle`'s own bytes. An empty needle is contained in everything.
+pub fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() == 0 || h.len() < n.len() {
+        return n.len() == 0;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut j = 0usize;
+        let mut matched = true;
+        while j < n.len() && matched {
+            let a = h[i + j];
+            let b = n[j];
+            if a != b && !ascii_case_eq(a, b) {
+                matched = false;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strip a leading prefix, as the Emby path mapping uses (`str`'s
+/// `strip_prefix`): `None` when `s` does not start with `prefix`.
+///
+/// The lifetime is written out because there are two input lifetimes and
+/// nothing to elide against — the Rust oracle's signature says the same.
+pub fn strip_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.strip_prefix(prefix)
+}
+
+//
+// Unit tests — `bazel test //pytext:pytext_test`. These are the Rust oracle's
+// own tests from src/pytext.rs (mod tests). Collection results are checked by
+// length plus indexed elements, because neither `vec![]` nor `assert_eq!` on a
+// `Vec` appears anywhere in the sibling corpus.
+
+#[test]
+fn trim_matches_python_strip() {
+    assert_eq!(py_trim("  hi \n\t"), "hi");
+    assert_eq!(py_trim("\u{1c}\u{1d}hi\u{1e}"), "hi");
+    assert_eq!(py_trim("\u{a0}hi\u{a0}"), "hi");
+    assert_eq!(py_trim("  "), "");
+}
+
+#[test]
+fn split_lines_matches_python_boundaries() {
+    // Line count for every case the oracle pins, against CPython 3 behaviour.
+    if py_split_lines("").len() != 0 {
+        panic!("empty input must yield no lines");
+    }
+    if py_split_lines("a").len() != 1 {
+        panic!("a single character must yield one line");
+    }
+    if py_split_lines("a\n").len() != 1 {
+        panic!("a trailing break must not add an empty line");
+    }
+    if py_split_lines("a\n\n").len() != 2 {
+        panic!("a blank line must be kept");
+    }
+    if py_split_lines("\n").len() != 1 {
+        panic!("a lone break must yield one empty line");
+    }
+    if py_split_lines("a\r\nb").len() != 2 {
+        panic!("CRLF must count as one break");
+    }
+    if py_split_lines("a\rb").len() != 2 {
+        panic!("a lone CR must be a break");
+    }
+    if py_split_lines("a\r\n").len() != 1 {
+        panic!("a trailing CRLF must not add an empty line");
+    }
+    if py_split_lines("a\u{b}b\u{c}c").len() != 3 {
+        panic!("vertical tab and form feed must be breaks");
+    }
+    if py_split_lines("a\u{1c}b\u{1d}c\u{1e}d").len() != 4 {
+        panic!("the information separators must be breaks");
+    }
+    if py_split_lines("a\u{85}b").len() != 2 {
+        panic!("NEL must be a break");
+    }
+    if py_split_lines("a\u{2028}b\u{2029}c").len() != 3 {
+        panic!("the Unicode line and paragraph separators must be breaks");
+    }
+    if py_split_lines("\u{e9}\u{2045}\u{2045}x").len() != 1 {
+        panic!("a multi-byte character must not be split");
+    }
+    if py_split_lines("\u{e9}\n\u{e9}").len() != 2 {
+        panic!("a break between multi-byte characters must split cleanly");
+    }
+
+    // The slices themselves, for the cases where the cut position matters.
+    let crlf = py_split_lines("a\r\nb");
+    assert_eq!(crlf[0], "a");
+    assert_eq!(crlf[1], "b");
+
+    let blank = py_split_lines("a\n\n");
+    assert_eq!(blank[0], "a");
+    assert_eq!(blank[1], "");
+
+    let multi = py_split_lines("\u{e9}\n\u{e9}");
+    assert_eq!(multi[0], "\u{e9}");
+    assert_eq!(multi[1], "\u{e9}");
+
+    let intact = py_split_lines("\u{e9}\u{2045}\u{2045}x");
+    assert_eq!(intact[0], "\u{e9}\u{2045}\u{2045}x");
+}
+
+#[test]
+fn ascii_insensitive_contains() {
+    assert!(contains_ignore_ascii_case("http://X/Movie/1", "/movie/"));
+    assert!(!contains_ignore_ascii_case("http://X/movie", "/movie/"));
+    assert!(contains_ignore_ascii_case("abc", ""));
+}
