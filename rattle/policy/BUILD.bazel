@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Backoff and orphan-guard policy: the pure arithmetic lifted out of runner.rs.
+# Plain Rattle so the BRIEF's required proofs are checked (next_wait bounds and
+# the orphan guard's never-remove-too-much property).
+rattle_library(
+    name = "policy",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "policy_test",
+    size = "small",
+    crate = ":policy",
+)

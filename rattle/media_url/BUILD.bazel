@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Media URL origin rewriting: pure string logic ported from src/media_url.rs.
+# Not a BRIEF proof target, and its string slicing would need char-boundary
+# reasoning the tactics cannot reach, so it carries no #[total]; the unit tests
+# mirror the Rust oracle's tests in src/media_url.rs.
+rattle_library(
+    name = "media_url",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "media_url_test",
+    size = "small",
+    crate = ":media_url",
+)

@@ -1,0 +1,181 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Media URL origin rewriting — ported from src/media_url.rs.
+//!
+//! Only the origin (scheme, host, port) is replaced; path, query and fragment
+//! are carried over untouched, because the path is what the backend and the
+//! proxy use to identify the stream.
+//!
+//! This is not one of the BRIEF's required proof targets, and the string
+//! slicing below would need char-boundary reasoning the tactics cannot reach,
+//! so it carries no `#[total]`. Correctness is pinned by the unit tests, which
+//! are the Rust oracle's own tests from src/media_url.rs, ported verbatim.
+
+/// Split a URL into its origin ("scheme://authority") and everything after it.
+///
+/// The origin ends at the first "/", "?" or "#" after the "://". A URL without
+/// "://" has no origin, which is the only thing this module treats as "not a
+/// URL". The terminator scan is over bytes: the three targets are ASCII, which
+/// can never be a UTF-8 continuation byte, so a byte index is always a
+/// character boundary.
+fn split_origin(url: &str) -> Option<(&str, &str)> {
+    let scheme_end = match url.find("://") {
+        Some(index) => index + 3,
+        None => return None,
+    };
+    let bytes = url.as_bytes();
+    let end = match bytes[scheme_end..].iter().position(|b| *b == b'/' || *b == b'?' || *b == b'#') {
+        Some(offset) => scheme_end + offset,
+        None => url.len(),
+    };
+    Some((&url[..end], &url[end..]))
+}
+
+/// The authority part of an origin: everything after the "://".
+fn authority(origin: &str) -> &str {
+    match origin.find("://") {
+        Some(index) => &origin[index + 3..],
+        None => origin,
+    }
+}
+
+/// Point a URL at the origin of the base URL, keeping its path, query and
+/// fragment.
+///
+/// A URL without a scheme, a base without one, and a base with an empty
+/// authority all come back unchanged: a misconfigured proxy must not be able
+/// to mangle the library.
+pub fn rewrite_media_url(url: &str, base: &str) -> String {
+    let base_origin = match split_origin(base) {
+        Some((origin, _)) => origin,
+        None => return url.to_string(),
+    };
+    if authority(base_origin).is_empty() {
+        return url.to_string();
+    }
+    let rest = match split_origin(url) {
+        Some((_, rest)) => rest,
+        None => return url.to_string(),
+    };
+    format!("{}{}", base_origin.trim_end_matches('/'), rest)
+}
+
+/// Rewrite the URL lines of a live TV entry (an #EXTINF line, then one or more
+/// URL lines).
+///
+/// The #EXTINF line is kept verbatim; anything not starting with "#" is treated
+/// as a URL.
+pub fn rewrite_live_tv_entry(entry: &str, base: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for line in entry.split('\n') {
+        if !first {
+            out.push_str("\n");
+        }
+        first = false;
+        if line.starts_with('#') {
+            out.push_str(line);
+        } else {
+            out.push_str(&rewrite_media_url(line, base));
+        }
+    }
+    out
+}
+
+//
+// Unit tests — `bazel test //media_url:media_url_test`. These are the Rust
+// oracle's own tests from src/media_url.rs (mod tests), ported verbatim.
+
+#[test]
+fn the_origin_is_replaced_and_the_path_kept() {
+    assert_eq!(
+        rewrite_media_url(
+            "http://iptv.example:25461/movie/u/p/1.mp4",
+            "http://iptv-proxy.br:8080"
+        ),
+        "http://iptv-proxy.br:8080/movie/u/p/1.mp4"
+    );
+}
+
+#[test]
+fn path_query_and_fragment_survive() {
+    assert_eq!(
+        rewrite_media_url(
+            "http://a.example/series/1.mkv?token=x#t=10",
+            "http://b.example"
+        ),
+        "http://b.example/series/1.mkv?token=x#t=10"
+    );
+}
+
+#[test]
+fn a_base_without_a_path_is_used_as_is() {
+    assert_eq!(
+        rewrite_media_url("https://a.example:8096/live/1.ts", "http://b.example:8080"),
+        "http://b.example:8080/live/1.ts"
+    );
+}
+
+#[test]
+fn a_trailing_slash_on_the_base_is_trimmed() {
+    assert_eq!(
+        rewrite_media_url("http://a.example/movie/1.mp4", "http://b.example:8080/"),
+        "http://b.example:8080/movie/1.mp4"
+    );
+    assert_eq!(
+        rewrite_media_url("http://a.example/", "http://b.example/"),
+        "http://b.example/"
+    );
+}
+
+#[test]
+fn a_url_without_a_scheme_is_left_alone() {
+    assert_eq!(
+        rewrite_media_url("/movie/1.mp4", "http://b.example"),
+        "/movie/1.mp4"
+    );
+    assert_eq!(
+        rewrite_media_url("movie/1.mp4", "http://b.example"),
+        "movie/1.mp4"
+    );
+}
+
+#[test]
+fn a_base_without_a_scheme_changes_nothing() {
+    assert_eq!(
+        rewrite_media_url("http://a.example/movie/1.mp4", "b.example:8080"),
+        "http://a.example/movie/1.mp4"
+    );
+}
+
+#[test]
+fn a_base_with_an_empty_authority_changes_nothing() {
+    assert_eq!(
+        rewrite_media_url("http://a.example/movie/1.mp4", "http://"),
+        "http://a.example/movie/1.mp4"
+    );
+    assert_eq!(
+        rewrite_media_url("http://a.example/movie/1.mp4", "http:///path"),
+        "http://a.example/movie/1.mp4"
+    );
+}
+
+#[test]
+fn a_live_entry_keeps_its_extinf_line() {
+    let entry = "#EXTINF:-1 tvg-name=\"News\",News\nhttp://a.example/live/1.ts";
+    assert_eq!(
+        rewrite_live_tv_entry(entry, "http://b.example:8080"),
+        "#EXTINF:-1 tvg-name=\"News\",News\nhttp://b.example:8080/live/1.ts"
+    );
+}
+
+#[test]
+fn a_live_entry_may_carry_several_url_lines() {
+    let entry =
+        "#EXTINF:-1 tvg-name=\"News\",News\nhttp://a.example/1.ts\nhttp://a.example/2.ts";
+    assert_eq!(
+        rewrite_live_tv_entry(entry, "http://b.example"),
+        "#EXTINF:-1 tvg-name=\"News\",News\nhttp://b.example/1.ts\nhttp://b.example/2.ts"
+    );
+}

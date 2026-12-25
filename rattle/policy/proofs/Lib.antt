@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.policy.crate.needs use next_wait-returns-goal
+pub next_wait-returns : next_wait-returns-goal {𝓁}
+next_wait-returns known = grind

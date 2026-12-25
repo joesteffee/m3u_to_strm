@@ -1,0 +1,359 @@
+#![dialect(Rust)]
+
+// Runtime API probe for the m3u-to-strm port: the std APIs this port needs
+// that the sibling probe never touched — directory listing, atomic fs ops,
+// sockets, clocks, sleep, env, and the collections/string methods the pure
+// crates rely on. Each group prints PASS/FAIL so a single run maps exactly
+// which APIs work at runtime, not just at compile time.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const STDOUT: u32 = 1;
+
+fn out(s: &str) {
+    let _ = std::io::write(STDOUT, s.as_bytes());
+}
+
+fn report(group: &str, ok: bool, detail: &str) {
+    let line = format!("{}: {} ({})\n", group, if ok { "PASS" } else { "FAIL" }, detail);
+    out(line.as_str());
+}
+
+fn main() -> u8 {
+    let mut all_ok = true;
+
+    // ---- fs + path ----
+    let base = PathBuf::from("/tmp/m3u-strm-probe");
+    let _ = std::fs::remove_dir_all(&base);
+    let mut fs_ok = true;
+    let mut fs_detail = String::new();
+    match std::fs::create_dir_all(base.join("sub").as_path()) {
+        Ok(()) => {}
+        Err(e) => {
+            fs_ok = false;
+            fs_detail = format!("create_dir_all: {e}");
+        }
+    }
+    if fs_ok {
+        let target = base.join("a.txt");
+        match std::fs::write(target.as_path(), b"hello\n") {
+            Ok(()) => {}
+            Err(e) => {
+                fs_ok = false;
+                fs_detail = format!("write: {e}");
+            }
+        }
+    }
+    if fs_ok {
+        match std::fs::read_to_string(base.join("a.txt").as_path()) {
+            Ok(t) => {
+                if t != "hello\n" {
+                    fs_ok = false;
+                    fs_detail = "read_to_string mismatch".to_string();
+                }
+            }
+            Err(e) => {
+                fs_ok = false;
+                fs_detail = format!("read_to_string: {e}");
+            }
+        }
+    }
+    if fs_ok {
+        // atomic rename
+        let tmp = base.join("a.txt.m3u-to-strm.part");
+        let finalp = base.join("b.txt");
+        match std::fs::write(tmp.as_path(), b"x")
+            .and_then(|_| std::fs::rename(tmp.as_path(), finalp.as_path()))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                fs_ok = false;
+                fs_detail = format!("rename: {e}");
+            }
+        }
+    }
+    if fs_ok {
+        // read_dir + DirEntry
+        match std::fs::read_dir(base.as_path()) {
+            Ok(entries) => {
+                let mut names: Vec<String> = Vec::new();
+                let mut saw_dir = false;
+                for entry in entries {
+                    match entry {
+                        Ok(e) => {
+                            let t = e.file_type();
+                            match t {
+                                Ok(ft) => {
+                                    if ft.is_dir() {
+                                        saw_dir = true;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            names.push(e.file_name().to_string_lossy().into_owned());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                names.sort();
+                if !saw_dir {
+                    fs_ok = false;
+                    fs_detail = "read_dir saw no subdir".to_string();
+                }
+                if names.is_empty() {
+                    fs_ok = false;
+                    fs_detail = "read_dir empty".to_string();
+                }
+            }
+            Err(e) => {
+                fs_ok = false;
+                fs_detail = format!("read_dir: {e}");
+            }
+        }
+    }
+    if fs_ok {
+        match std::fs::remove_dir_all(&base) {
+            Ok(()) => {}
+            Err(e) => {
+                fs_ok = false;
+                fs_detail = format!("remove_dir_all: {e}");
+            }
+        }
+    }
+    report("fs", fs_ok, fs_detail.as_str());
+    all_ok = all_ok && fs_ok;
+
+    // ---- path methods ----
+    let mut path_ok = true;
+    let mut path_detail = String::new();
+    let p = Path::new("/a/b/c.txt");
+    match p.parent() {
+        Some(par) => {
+            if par.to_string_lossy().into_owned() != "/a/b" {
+                path_ok = false;
+                path_detail = "parent wrong".to_string();
+            }
+        }
+        None => {
+            path_ok = false;
+            path_detail = "parent none".to_string();
+        }
+    }
+    if path_ok {
+        match p.file_name() {
+            Some(f) => {
+                if f.to_string_lossy().into_owned() != "c.txt" {
+                    path_ok = false;
+                    path_detail = "file_name wrong".to_string();
+                }
+            }
+            None => {
+                path_ok = false;
+                path_detail = "file_name none".to_string();
+            }
+        }
+    }
+    if path_ok {
+        let j = Path::new("/a").join("b").join("c.txt");
+        if j.to_string_lossy().into_owned() != "/a/b/c.txt" {
+            path_ok = false;
+            path_detail = "join wrong".to_string();
+        }
+        if !j.starts_with("/a") {
+            path_ok = false;
+            path_detail = "starts_with wrong".to_string();
+        }
+    }
+    report("path", path_ok, path_detail.as_str());
+    all_ok = all_ok && path_ok;
+
+    // ---- net: listener + stream + read/write + timeouts ----
+    let mut net_ok = true;
+    let mut net_detail = String::new();
+    match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => {
+            match listener.local_addr() {
+                Ok(addr) => {
+                    let url_port = addr.port();
+                    let server = thread::spawn(move || {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = [0u8; 256];
+                                let _ = stream.read(&mut buf);
+                                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nhi");
+                                let _ = stream.flush();
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                    match TcpStream::connect(format!("127.0.0.1:{url_port}").as_str()) {
+                        Ok(mut stream) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.write_all(b"GET / HTTP/1.1\r\n\r\n");
+                            let _ = stream.flush();
+                            let mut resp = [0u8; 64];
+                            let n = stream.read(&mut resp);
+                            match n {
+                                Ok(0) => {
+                                    net_ok = false;
+                                    net_detail = "read 0 bytes".to_string();
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    net_ok = false;
+                                    net_detail = format!("read: {e}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            net_ok = false;
+                            net_detail = format!("connect: {e}");
+                        }
+                    }
+                    let _ = server.join();
+                }
+                Err(e) => {
+                    net_ok = false;
+                    net_detail = format!("local_addr: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            net_ok = false;
+            net_detail = format!("bind: {e}");
+        }
+    }
+    report("net", net_ok, net_detail.as_str());
+    all_ok = all_ok && net_ok;
+
+    // ---- time + thread ----
+    let mut time_ok = true;
+    let mut time_detail = String::new();
+    let start = SystemTime::now();
+    thread::sleep(Duration::from_millis(10));
+    match start.duration_since(UNIX_EPOCH) {
+        Ok(d) => {
+            if d.as_secs() < 1_700_000_000 {
+                time_ok = false;
+                time_detail = "clock looks wrong".to_string();
+            }
+        }
+        Err(e) => {
+            time_ok = false;
+            time_detail = format!("duration_since: {e}");
+        }
+    }
+    report("time", time_ok, time_detail.as_str());
+    all_ok = all_ok && time_ok;
+
+    // ---- collections ----
+    let mut coll_ok = true;
+    let mut coll_detail = String::new();
+    let mut map: HashMap<String, usize> = HashMap::new();
+    map.insert("a".to_string(), 1);
+    match map.get("a") {
+        Some(v) => {
+            if *v != 1 {
+                coll_ok = false;
+                coll_detail = "map get wrong".to_string();
+            }
+        }
+        None => {
+            coll_ok = false;
+            coll_detail = "map get none".to_string();
+        }
+    }
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    set.insert("b".to_string());
+    set.insert("a".to_string());
+    if !set.contains("a") || set.len() != 2 {
+        coll_ok = false;
+        coll_detail = "btree set wrong".to_string();
+    }
+    report("collections", coll_ok, coll_detail.as_str());
+    all_ok = all_ok && coll_ok;
+
+    // ---- string methods the pure crates need ----
+    let mut str_ok = true;
+    let mut str_detail = String::new();
+    if "AbC".to_lowercase() != "abc" {
+        str_ok = false;
+        str_detail = "to_lowercase".to_string();
+    }
+    if !"hello".contains("ell") {
+        str_ok = false;
+        str_detail = "contains".to_string();
+    }
+    if "a-b".replace('-', "_") != "a_b" {
+        str_ok = false;
+        str_detail = "replace".to_string();
+    }
+    if "  x ".trim() != "x" {
+        str_ok = false;
+        str_detail = "trim".to_string();
+    }
+    if "a,b".split(',').count() != 2 {
+        str_ok = false;
+        str_detail = "split count".to_string();
+    }
+    let mut ci = 0;
+    for (i, c) in "ab".char_indices() {
+        ci += i;
+        ci += c as usize;
+    }
+    if ci != 0 + 97 + 1 + 98 {
+        str_ok = false;
+        str_detail = "char_indices".to_string();
+    }
+    // windows() does not exist on &str — the port slices by explicit index.
+    let mut wcount = 0;
+    let wb = "abc".as_bytes();
+    let mut wi = 0;
+    while wi + 2 <= wb.len() {
+        let _w = &wb[wi..wi + 2];
+        wcount += 1;
+        wi += 1;
+    }
+    if wcount != 2 {
+        str_ok = false;
+        str_detail = "manual windows".to_string();
+    }
+    if !("Ab".eq_ignore_ascii_case("ab")) {
+        str_ok = false;
+        str_detail = "eq_ignore_ascii_case".to_string();
+    }
+    let n: u64 = "42".parse().unwrap_or(0);
+    if n != 42 {
+        str_ok = false;
+        str_detail = "parse u64".to_string();
+    }
+    report("string", str_ok, str_detail.as_str());
+    all_ok = all_ok && str_ok;
+
+    // ---- env ----
+    let mut env_ok = true;
+    let mut env_detail = String::new();
+    match std::env::var("PATH") {
+        Ok(_) => {}
+        Err(e) => {
+            env_ok = false;
+            env_detail = format!("env::var: {e}");
+        }
+    }
+    report("env", env_ok, env_detail.as_str());
+    all_ok = all_ok && env_ok;
+
+    if all_ok {
+        out("ALL PASS\n");
+        0
+    } else {
+        out("SOME FAILED\n");
+        1
+    }
+}

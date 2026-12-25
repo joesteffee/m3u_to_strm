@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Risk probe: the std APIs this port needs that the sibling port never used
+# (directory listing, atomic rename, sleep, clocks). Builds or it doesn't;
+# runtime output is inspected by hand on Tower.
+rattle_binary(
+    name = "probe",
+    deps = ["@rattle//library/std"],
+)

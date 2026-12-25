@@ -1,0 +1,9 @@
+"""m3u-to-strm rewritten in Rattle. See handoff/BRIEF.md in the source repo."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # NAS build host layout: /mnt/cache/rattle/{src, m3u-to-strm}; the bazel
+    # module is the rattle/ subdir of the monorepo clone at src/.
+    path = "../src/rattle",
+)

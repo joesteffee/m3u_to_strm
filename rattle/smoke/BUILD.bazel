@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Toolchain smoke test: the GUIDE's documented `max` example, with a real
+# contract and the default tactic. If this builds and proves, the specs/,
+# proofs/ and .dev pipeline works and the real crates can follow.
+rattle_library(
+    name = "smoke",
+    deps = ["@rattle//library/std"],
+)
