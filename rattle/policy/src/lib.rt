@@ -20,20 +20,22 @@ pub const ORPHANS_ALWAYS_ALLOWED: usize = 50;
 /// up to MAX_BACKOFF_SECONDS. A playlist whose passes keep failing is usually a
 /// provider outage, so hammering it every interval only makes it worse.
 ///
-/// The upper bound is proved here: the wait never exceeds max(interval, 86400),
-/// so a long outage can never stretch the loop past a day per pass. The matching
-/// lower bound (`interval ≤ result`, the wait never drops below the interval) is
-/// checked by `policy_test`; a formal AnTT proof needs `1 ≤ 2^n` for Nat
-/// exponentiation, which the current tactics cannot reach (see handoff/STATUS.md).
+/// Both bounds are proved here. The trailing `.max(interval)` is the floor: the
+/// wait never drops below the interval. The `.min(MAX_BACKOFF_SECONDS)` cap keeps
+/// it at or below max(interval, 86400), so a long outage can never stretch the
+/// loop past a day per pass. The doubling factor is ≥ 1, so the product is already
+/// ≥ interval, which makes clamping to [interval, cap] equivalent to the previous
+/// nested `min(cap.max(interval))` form — the unit tests pin the unchanged values.
 #[total]
 pub fn next_wait(interval: u64, failures: u32) -> u64
-    ensures { result ≤ max interval 86400 }
+    ensures { (interval ≤ result) × (result ≤ max interval 86400) }
 {
     let exponent = failures.saturating_sub(1).min(32);
     let factor = 1u64 << exponent;
     interval
         .saturating_mul(factor)
-        .min(MAX_BACKOFF_SECONDS.max(interval))
+        .min(MAX_BACKOFF_SECONDS)
+        .max(interval)
 }
 
 /// Whether so much of a library went missing that the playlist is more likely
@@ -75,9 +77,10 @@ fn next_wait_never_exceeds_the_backoff_cap() {
 
 #[test]
 fn next_wait_never_drops_below_the_interval() {
-    // `interval <= result` is the lower bound AnTT's tactics could not prove
-    // (it needs `1 <= 2^n` for Nat exponentiation). Verified here instead, per
-    // the BRIEF's escape hatch, across the whole failure range.
+    // `interval <= result` (the wait never drops below the interval) is now
+    // proved by AnTT: the trailing `.max(interval)` makes it follow from max
+    // alone. This test pins the same bound across the whole failure range so a
+    // regression is still caught directly.
     let mut failures = 0u32;
     while failures <= 70 {
         let w = next_wait(60, failures);

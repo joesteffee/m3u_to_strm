@@ -2,8 +2,9 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-24 (session 5 — first real crate `policy` is GREEN on Tower: AnTT
-proofs + 6 unit tests, `bazel test //policy:policy_test` → 6 passed, 0 failed)
+Last updated: 2026-12-24 — reviewer's two items DONE (`rattle/` committed as 8e830ce; the
+`next_wait` lower bound is now PROVED by AnTT after the `.max(interval)` restructure).
+`policy` 6/6 + `media_url` 9/9 re-verified green on Tower this session.
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -11,9 +12,10 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. The **first production crate (`policy`) is green on Tower**: the backoff (`next_wait`)
-and orphan-guard (`too_many_orphans`) arithmetic lifted out of `runner.rs`, with AnTT
-contracts/proofs and six `#[test]` unit tests. This also settled the open dialect question:
+Tower. Two production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
+proofs and six unit tests) and **`media_url`** (origin rewriting + live-entry handling, nine
+unit tests mirroring `src/media_url.rs`). This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
 (no need to split pure/test crates).
@@ -30,9 +32,11 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   (`#[test] fn` + `panic!`/`assert_eq!` in `#![dialect(Rust)]` crates, wired with
   `rattle_test(crate = ":lib")`) is what `policy` follows. Sibling uses no `#[total]` at all.
 - **`policy` crate complete and green** (`rattle/policy/`):
-  - `next_wait(interval, failures)` — `ensures { result ≤ max interval 86400 }`. Upper bound
-    **PROVED** by `grind` (policy/proofs/Lib.antt). The matching lower bound `interval ≤ result`
-    is **UNPROVED** (tactic limits, see below); it is checked by a unit test instead.
+  - `next_wait(interval, failures)` — `ensures { (interval ≤ result) × (result ≤ max interval 86400) }`.
+    BOTH bounds **PROVED** by `grind` (policy/proofs/Lib.antt). Session 6 restructured the body
+    (reviewer's fix) to end with `.max(interval)` after `.min(MAX_BACKOFF_SECONDS)`, which makes
+    the lower bound follow from `max` alone — no power lemma needed. Behaviour is unchanged; the
+    six tests pin the same values.
   - `too_many_orphans(orphans, total, max_percent)` — full ensures **PROVED** automatically by
     Lemmas.Auto (no hand-written proof needed).
   - Six `#[test]` unit tests pin the exact Rust-oracle values (src/runner.rs): first failures
@@ -41,20 +45,34 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
     thresholds. All six pass.
   - Header is `#![dialect(Rust)]` + `#![targets("x86_64-linux")]`. BUILD.bazel uses
     `rattle_library` + `rattle_test(crate = ":policy")`, matching the sibling exactly.
+- **`media_url` crate complete and green** (`rattle/media_url/`): `rewrite_media_url` (origin
+  replacement, path/query/fragment preserved) + `rewrite_live_tv_entry` (keeps the #EXTINF
+  line, handles multi-URL live entries). Nine `#[test]` unit tests mirroring `src/media_url.rs`.
+  Re-verified green on Tower this session (9 passed, 0 failed). Pure string logic — no
+  `#[total]` arithmetic proofs needed here.
+- **`rattle/` committed** to the local `rattle` branch (8e830ce): policy, media_url, probe,
+  smoke, and the Bazel/MODULE build config. Public-repo scan clean (no hostnames / credentials;
+  only a dummy `?token=x` on reserved `*.example` test domains and `127.0.0.1` loopback in the
+  probe). No `._*` / log files present.
 
-## Reviewer note (2026-12-24 18:35) — do these two first
+## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
 The previous run was cut off at 15:36 because the model output fell into a repetition loop.
 Nothing was lost, but `rattle/` had never been committed.
 
 1. Commit `rattle/` and this file to the local `rattle` branch now, and commit after every
    crate that turns green. Leave out bazel logs and `._*` files.
+   → **DONE (8e830ce).** `rattle/` + STATUS.md committed; secret/hostname scan clean; no
+   `._*`/log files. Will commit after each subsequent green crate.
 2. The `next_wait` lower bound is provable without any power lemma. End the function with
    `.max(interval)` after the `.min(...)`: the result is the same for every input, because
    factor >= 1 already keeps it at or above the interval, and `interval ≤ result` then
    follows from max alone. Put `(interval ≤ result) × (result ≤ max interval 86400)` in the
    ensures, keep the tests, and update the "UNPROVED" entries and the doc comment.
-   If it still fails after a few attempts, record what you tried and move on.
+   → **DONE.** Body restructured to `.min(MAX_BACKOFF_SECONDS).max(interval)`; the ensures is
+   now that conjunction; `grind` discharges it (theorem step passes on Tower) and all 6 unit
+   tests still pass. The lower bound is PROVED, not merely tested. Doc comment and the
+   UNPROVED entries below are updated.
 
 ## Next (in order)
 
@@ -66,7 +84,14 @@ Nothing was lost, but `rattle/` had never been committed.
 2. **playlist (M3U parse)** — only 2 simple regexes (tvg-name="...", group-title="..."),
    hand-writable as key="value" extraction. Termination / no-OOB proof via `#[total]`.
 3. **pytext (UTF-8 stream check)** — termination / no-OOB proof via `#[total]` (BRIEF proof #4).
-4. **media_url, paths, config** — percent-encoding, path joining, env parsing + validation.
+   Research already done (keep): unify the two Rust split paths into ONE byte scan that checks
+   full multi-byte sequences and never splits on a lone 0x85 / 0xE2; `py_trim`'s
+   `trim_matches(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))` maps onto Rattle's
+   `impl<F: FnMut(char)->bool + Unconditional + Drop> Pattern for F` (patterns.rt:231); Rattle
+   supports `\u{...}` in both hex cases; `&str::windows` is missing so slice by explicit index;
+   test vector `py_split_lines("é⁅\u{2045}x") == vec!["é⁅⁅x"]`. OPEN: does `vec![]` + `assert_eq!`
+   on `Vec<&str>` work in Rattle (sibling has zero `vec!` usage)? Verify before relying on it.
+4. **paths, config** — path joining, env parsing + validation. (media_url is DONE.)
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
    http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
    (hand-rolled civil-from-days for the timestamp), runner, app/main.
@@ -78,8 +103,7 @@ Nothing was lost, but `rattle/` had never been committed.
 
 ## AnTT proofs required by BRIEF (at minimum)
 
-- next_wait never < interval and never > max(interval, 86400)
-  → upper bound PROVED (grind); lower bound UNPROVED, covered by a test (escape hatch).
+- next_wait never < interval and never > max(interval, 86400) → BOTH PROVED (grind, session 6).
 - orphan guard never permits removal above limit (beyond the 50-file allowance) → PROVED (auto).
 - sanitized name: no '/', no NUL, never "" or "." or ".."  → NOT YET (naming crate).
 - parser + UTF-8 checker terminate, no out-of-bounds indexing  → NOT YET (playlist/pytext).
@@ -91,16 +115,18 @@ List unproved items here honestly. IO code is not proved.
 
 - Toolchain + AnTT pipeline: PROVEN working (smoke `max` contract builds; std theorems check).
 - Runtime API surface: PROVEN by probe (all groups PASS).
-- **policy::next_wait upper bound `result ≤ max interval 86400`: PROVED (grind).**
-- **policy::next_wait lower bound `interval ≤ result`: UNPROVED.** grind_qf and grind both
-  fail because they cannot evaluate Nat exponentiation (`2 ^ n`); grind reports it "did not
-  look into the power terms." `Lemmas/Numbers/Elementary/Powers.antt` holds real-power lemmas
-  only (nothing yields `1 ≤ 2^n`). There is no `sorry`/admission keyword, and the per-crate
-  `proved = False` / `--unproved` switch is too blunt (it would also drop the proved orphan
-  guard). Taken the BRIEF escape hatch: kept the test, listed here. Covered by the unit test
-  `next_wait_never_drops_below_the_interval`.
+- **policy::next_wait — BOTH bounds PROVED (grind).** Contract is the conjunction
+  `(interval ≤ result) × (result ≤ max interval 86400)`. Session 6 restructured the body to
+  `.min(MAX_BACKOFF_SECONDS).max(interval)` (reviewer's fix): because the doubling factor is
+  ≥ 1 the product is already ≥ interval, so the trailing `.max(interval)` never changes the
+  value but makes the lower bound follow from `max` alone — `grind` discharges the conjunction
+  with no power lemma. (Previously the lower bound was UNPROVED: grind_qf and grind could not
+  evaluate Nat exponentiation `2^n` — "did not look into the power terms" — and
+  `Lemmas/Numbers/Elementary/Powers.antt` holds real-power lemmas only. The restructure
+  sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
-- policy unit tests: 6/6 pass (`bazel test //policy:policy_test`).
+- policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass (`bazel test //policy:policy_test
+  //media_url:media_url_test`, re-run this session — see Test commands for the real output).
 - Port-specific proofs (sanitize, parser/UTF-8 termination): NOT YET WRITTEN.
 
 ## Regressions
@@ -115,10 +141,11 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar czf - policy media_url | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
 - `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //policy:policy_test
-  --test_output=all --nocache_test_results 2>&1 | tail -30"'`
-  → prints `ok policy::<test>` per test and `6 passed, 0 failed`; the theorem step re-proves
-  the next_wait upper bound and the orphan guard. (Builds are ~3-13 s when std is cached.)
+  //media_url:media_url_test --test_output=all --nocache_test_results 2>&1 | tail -60"'`
+  → prints `ok <crate>::<test>` per test; `6 passed, 0 failed` (policy) and `9 passed, 0 failed`
+  (media_url); the theorem step re-proves the next_wait bounds and the orphan guard. (Builds are
+  ~3-13 s when std is cached; ~20 s for both targets with the theorem step.)
 - `bazel run //probe:probe` → "ALL PASS".
