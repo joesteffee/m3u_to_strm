@@ -2,26 +2,29 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-26 14:45 (reviewer shortened this file; details are in handoff/HISTORY.md).
+Last updated: 2026-12-26 15:22 (http transport half done; reviewer had shortened this file —
+details in handoff/HISTORY.md).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (12/12 test targets, 147 tests, rerun by the reviewer 2026-12-26 14:40)
+## Done (12/12 test targets, 157 tests, suite rerun uncached 2026-12-26 15:15)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 13, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
-engine), http 5 (pure core: query_string, reason, Utf8Stream). `loopprobe` = proved loop cores.
+engine), http 15 (pure core: query_string, reason, Utf8Stream; transport half: get_text,
+fetch_to_file, error_text, io_text over //httpclient — 10 transport tests incl. https
+rejection, 21 MB streaming download, redirect chain, utf-8 rejection).
+`loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
 
 ## Next (in order)
 
-1. **http, engine-backed half**: `get_text`, `fetch_to_file`, `io_text` over `//httpclient`, with
-   mock-server tests. Reject https URLs at startup with a clear error. Enough research has been
-   done: write the code now, build it, and fix what the compiler reports.
-2. emby client. 3. strm. 4. runner. 5. app/main.
-6. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
+1. emby client. 2. strm. 3. runner. 4. app/main — includes the BRIEF's "reject https URLs at
+   startup" check (the engine-backed http functions already reject https with a clear error,
+   wired and tested; the startup check belongs to the app entry point).
+5. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
    same fixtures plus a large generated playlist. Output trees byte-identical; record time and
    memory for both. The proved cores copy each line, so check that large playlists stay fast.
 
@@ -57,11 +60,11 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 - TLS/https: the vendored HTTP engine (`//httpclient`) is http:// only — its `prepare()`
   rejects https with "only http:// upstreams are supported (TLS is not implemented)". The
   oracle's `src/http.rs` uses ureq, which DOES support https, so this is a real regression
-  against the oracle. The production upstream is plain http:// (no TLS needed for parity),
-  but per the BRIEF the engine-backed http functions must reject https URLs at startup with
-  a clear error and never fall back silently. NOT YET WIRED: the engine-backed http
-  functions (`get_text`/`fetch_to_file`/`io_text`) are deferred, so the https-rejection path
-  is not yet in shipped code. Tracked as the first task of the engine-backed http milestone.
+  against the oracle. The production upstream is plain http:// (no TLS needed for parity).
+  Per the BRIEF: reject https with a clear error, never fall back silently. WIRED AND TESTED
+  at the http level (`https_is_rejected_with_a_clear_error_and_never_falls_back` covers both
+  `get_text` and `fetch_to_file`; nothing is contacted — prepare() rejects before any socket).
+  The BRIEF's "at startup" check lands with app/main (Next 4).
 
 ## Blockers
 
