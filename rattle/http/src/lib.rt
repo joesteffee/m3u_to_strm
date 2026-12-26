@@ -931,3 +931,35 @@ fn error_text_shapes_status_messages() {
     let want = "HTTP status code 404 when fetching http://x/p.m3u";
     assert_eq!(error_text(404, "http://x/p.m3u").as_str(), want);
 }
+
+#[test]
+fn https_is_rejected_with_a_clear_error_and_never_falls_back() {
+    // BRIEF known-risk 2: the engine is http:// only; https must be rejected
+    // with a clear error, never a silent fallback. Nothing is contacted: the
+    // engine's prepare() rejects the scheme before any socket is opened, and
+    // the ".invalid" TLD would never resolve anyway.
+    let result = get_text("https://example.invalid/playlist.m3u", 10);
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("https must be rejected"),
+    };
+    if !err.contains("only http:// upstreams are supported") {
+        panic!("unexpected error: {}", err);
+    }
+    let root = std::env::temp_dir().join("m3u-http-https");
+    let target = root.join("playlist.m3u");
+    let _ = fs::remove_dir_all(root.as_path());
+    let result = fetch_to_file("https://example.invalid/playlist.m3u", &target, None);
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("https must be rejected"),
+    };
+    if !err.contains("only http:// upstreams are supported") {
+        panic!("unexpected error: {}", err);
+    }
+    match fs::File::open(target.as_path()) {
+        Ok(_) => panic!("a rejected https fetch must not land"),
+        Err(_) => {}
+    }
+    let _ = fs::remove_dir_all(root.as_path());
+}
