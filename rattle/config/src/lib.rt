@@ -746,3 +746,211 @@ fn country_rule_resolves_include_then_exclude() {
         _ => panic!("off when neither set"),
     }
 }
+
+/// Replay one `should_filter_channel` parity case through the same env-parsing
+/// path the binary uses, exactly like the oracle's `tests/parity.rs`: the two
+/// code lists are joined with "," into the `INCLUDE_COUNTRY_CODES` /
+/// `FILTER_COUNTRY_CODES` env values (so trim/uppercase/dedupe/empty-means-
+/// unset normalisation is covered too), parsed by `build_in`, resolved to a
+/// `CountryRule`, and run through `filtered_by_country`.
+fn sfc_case(name: &str, include_csv: &str, filter_csv: &str) -> bool {
+    let cfg = build_in(&env_of(&[
+        ("INCLUDE_COUNTRY_CODES", include_csv),
+        ("FILTER_COUNTRY_CODES", filter_csv),
+    ]))
+    .unwrap();
+    let rule = cfg.country_rule();
+    filtered_by_country(name, &rule)
+}
+
+// ---- BEGIN GENERATED PARITY CASES (tools/gen_parity.py) ----
+/// Every `should_filter_channel` case from tests/fixtures/parity.json,
+/// replayed through the env-parsing path (sfc_case). Generated — do not edit.
+#[test]
+fn parity_should_filter_channel() {
+    if sfc_case("News UK [1080p]", "", "") != false { panic!("parity case 0"); }
+    if sfc_case("News UK [1080p]", "UK", "") != false { panic!("parity case 1"); }
+    if sfc_case("News UK [1080p]", "", "UK") != false { panic!("parity case 2"); }
+    if sfc_case("News UK [1080p]", "UK,US", "") != false { panic!("parity case 3"); }
+    if sfc_case("News UK [1080p]", "UK", "UK") != false { panic!("parity case 4"); }
+    if sfc_case("News UK [1080p]", "", "DE,UK,US") != false { panic!("parity case 5"); }
+    if sfc_case("News UK [1080p]", "DE", "UK") != false { panic!("parity case 6"); }
+    if sfc_case("News UK [1080p]", "FR", "FR") != false { panic!("parity case 7"); }
+    if sfc_case("News UK [720p]", "", "") != false { panic!("parity case 8"); }
+    if sfc_case("News UK [720p]", "UK", "") != false { panic!("parity case 9"); }
+    if sfc_case("News UK [720p]", "", "UK") != false { panic!("parity case 10"); }
+    if sfc_case("News UK [720p]", "UK,US", "") != false { panic!("parity case 11"); }
+    if sfc_case("News UK [720p]", "UK", "UK") != false { panic!("parity case 12"); }
+    if sfc_case("News UK [720p]", "", "DE,UK,US") != false { panic!("parity case 13"); }
+    if sfc_case("News UK [720p]", "DE", "UK") != false { panic!("parity case 14"); }
+    if sfc_case("News UK [720p]", "FR", "FR") != false { panic!("parity case 15"); }
+    if sfc_case("News UK [SD]", "", "") != false { panic!("parity case 16"); }
+    if sfc_case("News UK [SD]", "UK", "") != false { panic!("parity case 17"); }
+    if sfc_case("News UK [SD]", "", "UK") != false { panic!("parity case 18"); }
+    if sfc_case("News UK [SD]", "UK,US", "") != false { panic!("parity case 19"); }
+    if sfc_case("News UK [SD]", "UK", "UK") != false { panic!("parity case 20"); }
+    if sfc_case("News UK [SD]", "", "DE,UK,US") != false { panic!("parity case 21"); }
+    if sfc_case("News UK [SD]", "DE", "UK") != false { panic!("parity case 22"); }
+    if sfc_case("News UK [SD]", "FR", "FR") != false { panic!("parity case 23"); }
+    if sfc_case("News UK [HD]", "", "") != false { panic!("parity case 24"); }
+    if sfc_case("News UK [HD]", "UK", "") != false { panic!("parity case 25"); }
+    if sfc_case("News UK [HD]", "", "UK") != false { panic!("parity case 26"); }
+    if sfc_case("News UK [HD]", "UK,US", "") != false { panic!("parity case 27"); }
+    if sfc_case("News UK [HD]", "UK", "UK") != false { panic!("parity case 28"); }
+    if sfc_case("News UK [HD]", "", "DE,UK,US") != false { panic!("parity case 29"); }
+    if sfc_case("News UK [HD]", "DE", "UK") != false { panic!("parity case 30"); }
+    if sfc_case("News UK [HD]", "FR", "FR") != false { panic!("parity case 31"); }
+    if sfc_case("News UK [FHD]", "", "") != false { panic!("parity case 32"); }
+    if sfc_case("News UK [FHD]", "UK", "") != false { panic!("parity case 33"); }
+    if sfc_case("News UK [FHD]", "", "UK") != false { panic!("parity case 34"); }
+    if sfc_case("News UK [FHD]", "UK,US", "") != false { panic!("parity case 35"); }
+    if sfc_case("News UK [FHD]", "UK", "UK") != false { panic!("parity case 36"); }
+    if sfc_case("News UK [FHD]", "", "DE,UK,US") != false { panic!("parity case 37"); }
+    if sfc_case("News UK [FHD]", "DE", "UK") != false { panic!("parity case 38"); }
+    if sfc_case("News UK [FHD]", "FR", "FR") != false { panic!("parity case 39"); }
+    if sfc_case("News UK [4K]", "", "") != false { panic!("parity case 40"); }
+    if sfc_case("News UK [4K]", "UK", "") != false { panic!("parity case 41"); }
+    if sfc_case("News UK [4K]", "", "UK") != false { panic!("parity case 42"); }
+    if sfc_case("News UK [4K]", "UK,US", "") != false { panic!("parity case 43"); }
+    if sfc_case("News UK [4K]", "UK", "UK") != false { panic!("parity case 44"); }
+    if sfc_case("News UK [4K]", "", "DE,UK,US") != false { panic!("parity case 45"); }
+    if sfc_case("News UK [4K]", "DE", "UK") != false { panic!("parity case 46"); }
+    if sfc_case("News UK [4K]", "FR", "FR") != false { panic!("parity case 47"); }
+    if sfc_case("News UK [480p]", "", "") != false { panic!("parity case 48"); }
+    if sfc_case("News UK [480p]", "UK", "") != false { panic!("parity case 49"); }
+    if sfc_case("News UK [480p]", "", "UK") != false { panic!("parity case 50"); }
+    if sfc_case("News UK [480p]", "UK,US", "") != false { panic!("parity case 51"); }
+    if sfc_case("News UK [480p]", "UK", "UK") != false { panic!("parity case 52"); }
+    if sfc_case("News UK [480p]", "", "DE,UK,US") != false { panic!("parity case 53"); }
+    if sfc_case("News UK [480p]", "DE", "UK") != false { panic!("parity case 54"); }
+    if sfc_case("News UK [480p]", "FR", "FR") != false { panic!("parity case 55"); }
+    if sfc_case("UK: News", "", "") != false { panic!("parity case 56"); }
+    if sfc_case("UK: News", "UK", "") != false { panic!("parity case 57"); }
+    if sfc_case("UK: News", "", "UK") != false { panic!("parity case 58"); }
+    if sfc_case("UK: News", "UK,US", "") != false { panic!("parity case 59"); }
+    if sfc_case("UK: News", "UK", "UK") != false { panic!("parity case 60"); }
+    if sfc_case("UK: News", "", "DE,UK,US") != false { panic!("parity case 61"); }
+    if sfc_case("UK: News", "DE", "UK") != false { panic!("parity case 62"); }
+    if sfc_case("UK: News", "FR", "FR") != false { panic!("parity case 63"); }
+    if sfc_case("News (UK)", "", "") != false { panic!("parity case 64"); }
+    if sfc_case("News (UK)", "UK", "") != false { panic!("parity case 65"); }
+    if sfc_case("News (UK)", "", "UK") != false { panic!("parity case 66"); }
+    if sfc_case("News (UK)", "UK,US", "") != false { panic!("parity case 67"); }
+    if sfc_case("News (UK)", "UK", "UK") != false { panic!("parity case 68"); }
+    if sfc_case("News (UK)", "", "DE,UK,US") != false { panic!("parity case 69"); }
+    if sfc_case("News (UK)", "DE", "UK") != false { panic!("parity case 70"); }
+    if sfc_case("News (UK)", "FR", "FR") != false { panic!("parity case 71"); }
+    if sfc_case("News UK", "", "") != false { panic!("parity case 72"); }
+    if sfc_case("News UK", "UK", "") != false { panic!("parity case 73"); }
+    if sfc_case("News UK", "", "UK") != false { panic!("parity case 74"); }
+    if sfc_case("News UK", "UK,US", "") != false { panic!("parity case 75"); }
+    if sfc_case("News UK", "UK", "UK") != false { panic!("parity case 76"); }
+    if sfc_case("News UK", "", "DE,UK,US") != false { panic!("parity case 77"); }
+    if sfc_case("News UK", "DE", "UK") != false { panic!("parity case 78"); }
+    if sfc_case("News UK", "FR", "FR") != false { panic!("parity case 79"); }
+    if sfc_case("DE Das Erste [1080p]", "", "") != false { panic!("parity case 80"); }
+    if sfc_case("DE Das Erste [1080p]", "UK", "") != false { panic!("parity case 81"); }
+    if sfc_case("DE Das Erste [1080p]", "", "UK") != false { panic!("parity case 82"); }
+    if sfc_case("DE Das Erste [1080p]", "UK,US", "") != false { panic!("parity case 83"); }
+    if sfc_case("DE Das Erste [1080p]", "UK", "UK") != false { panic!("parity case 84"); }
+    if sfc_case("DE Das Erste [1080p]", "", "DE,UK,US") != false { panic!("parity case 85"); }
+    if sfc_case("DE Das Erste [1080p]", "DE", "UK") != false { panic!("parity case 86"); }
+    if sfc_case("DE Das Erste [1080p]", "FR", "FR") != false { panic!("parity case 87"); }
+    if sfc_case("es:La 1 [720p]", "", "") != false { panic!("parity case 88"); }
+    if sfc_case("es:La 1 [720p]", "UK", "") != false { panic!("parity case 89"); }
+    if sfc_case("es:La 1 [720p]", "", "UK") != false { panic!("parity case 90"); }
+    if sfc_case("es:La 1 [720p]", "UK,US", "") != false { panic!("parity case 91"); }
+    if sfc_case("es:La 1 [720p]", "UK", "UK") != false { panic!("parity case 92"); }
+    if sfc_case("es:La 1 [720p]", "", "DE,UK,US") != false { panic!("parity case 93"); }
+    if sfc_case("es:La 1 [720p]", "DE", "UK") != false { panic!("parity case 94"); }
+    if sfc_case("es:La 1 [720p]", "FR", "FR") != false { panic!("parity case 95"); }
+    if sfc_case("US|CNN [HD]", "", "") != false { panic!("parity case 96"); }
+    if sfc_case("US|CNN [HD]", "UK", "") != true { panic!("parity case 97"); }
+    if sfc_case("US|CNN [HD]", "", "UK") != false { panic!("parity case 98"); }
+    if sfc_case("US|CNN [HD]", "UK,US", "") != false { panic!("parity case 99"); }
+    if sfc_case("US|CNN [HD]", "UK", "UK") != true { panic!("parity case 100"); }
+    if sfc_case("US|CNN [HD]", "", "DE,UK,US") != true { panic!("parity case 101"); }
+    if sfc_case("US|CNN [HD]", "DE", "UK") != true { panic!("parity case 102"); }
+    if sfc_case("US|CNN [HD]", "FR", "FR") != true { panic!("parity case 103"); }
+    if sfc_case("france 2 [1080p]", "", "") != false { panic!("parity case 104"); }
+    if sfc_case("france 2 [1080p]", "UK", "") != false { panic!("parity case 105"); }
+    if sfc_case("france 2 [1080p]", "", "UK") != false { panic!("parity case 106"); }
+    if sfc_case("france 2 [1080p]", "UK,US", "") != false { panic!("parity case 107"); }
+    if sfc_case("france 2 [1080p]", "UK", "UK") != false { panic!("parity case 108"); }
+    if sfc_case("france 2 [1080p]", "", "DE,UK,US") != false { panic!("parity case 109"); }
+    if sfc_case("france 2 [1080p]", "DE", "UK") != false { panic!("parity case 110"); }
+    if sfc_case("france 2 [1080p]", "FR", "FR") != false { panic!("parity case 111"); }
+    if sfc_case("Canal+ [4K]", "", "") != false { panic!("parity case 112"); }
+    if sfc_case("Canal+ [4K]", "UK", "") != false { panic!("parity case 113"); }
+    if sfc_case("Canal+ [4K]", "", "UK") != false { panic!("parity case 114"); }
+    if sfc_case("Canal+ [4K]", "UK,US", "") != false { panic!("parity case 115"); }
+    if sfc_case("Canal+ [4K]", "UK", "UK") != false { panic!("parity case 116"); }
+    if sfc_case("Canal+ [4K]", "", "DE,UK,US") != false { panic!("parity case 117"); }
+    if sfc_case("Canal+ [4K]", "DE", "UK") != false { panic!("parity case 118"); }
+    if sfc_case("Canal+ [4K]", "FR", "FR") != false { panic!("parity case 119"); }
+    if sfc_case("Ukraine 1 [1080p]", "", "") != false { panic!("parity case 120"); }
+    if sfc_case("Ukraine 1 [1080p]", "UK", "") != false { panic!("parity case 121"); }
+    if sfc_case("Ukraine 1 [1080p]", "", "UK") != false { panic!("parity case 122"); }
+    if sfc_case("Ukraine 1 [1080p]", "UK,US", "") != false { panic!("parity case 123"); }
+    if sfc_case("Ukraine 1 [1080p]", "UK", "UK") != false { panic!("parity case 124"); }
+    if sfc_case("Ukraine 1 [1080p]", "", "DE,UK,US") != false { panic!("parity case 125"); }
+    if sfc_case("Ukraine 1 [1080p]", "DE", "UK") != false { panic!("parity case 126"); }
+    if sfc_case("Ukraine 1 [1080p]", "FR", "FR") != false { panic!("parity case 127"); }
+    if sfc_case("no codes here", "", "") != false { panic!("parity case 128"); }
+    if sfc_case("no codes here", "UK", "") != false { panic!("parity case 129"); }
+    if sfc_case("no codes here", "", "UK") != false { panic!("parity case 130"); }
+    if sfc_case("no codes here", "UK,US", "") != false { panic!("parity case 131"); }
+    if sfc_case("no codes here", "UK", "UK") != false { panic!("parity case 132"); }
+    if sfc_case("no codes here", "", "DE,UK,US") != false { panic!("parity case 133"); }
+    if sfc_case("no codes here", "DE", "UK") != false { panic!("parity case 134"); }
+    if sfc_case("no codes here", "FR", "FR") != false { panic!("parity case 135"); }
+    if sfc_case("", "", "") != false { panic!("parity case 136"); }
+    if sfc_case("", "UK", "") != false { panic!("parity case 137"); }
+    if sfc_case("", "", "UK") != false { panic!("parity case 138"); }
+    if sfc_case("", "UK,US", "") != false { panic!("parity case 139"); }
+    if sfc_case("", "UK", "UK") != false { panic!("parity case 140"); }
+    if sfc_case("", "", "DE,UK,US") != false { panic!("parity case 141"); }
+    if sfc_case("", "DE", "UK") != false { panic!("parity case 142"); }
+    if sfc_case("", "FR", "FR") != false { panic!("parity case 143"); }
+    if sfc_case("IT [1080p]", "", "") != false { panic!("parity case 144"); }
+    if sfc_case("IT [1080p]", "UK", "") != false { panic!("parity case 145"); }
+    if sfc_case("IT [1080p]", "", "UK") != false { panic!("parity case 146"); }
+    if sfc_case("IT [1080p]", "UK,US", "") != false { panic!("parity case 147"); }
+    if sfc_case("IT [1080p]", "UK", "UK") != false { panic!("parity case 148"); }
+    if sfc_case("IT [1080p]", "", "DE,UK,US") != false { panic!("parity case 149"); }
+    if sfc_case("IT [1080p]", "DE", "UK") != false { panic!("parity case 150"); }
+    if sfc_case("IT [1080p]", "FR", "FR") != false { panic!("parity case 151"); }
+    if sfc_case("XK [1080p]", "", "") != false { panic!("parity case 152"); }
+    if sfc_case("XK [1080p]", "UK", "") != false { panic!("parity case 153"); }
+    if sfc_case("XK [1080p]", "", "UK") != false { panic!("parity case 154"); }
+    if sfc_case("XK [1080p]", "UK,US", "") != false { panic!("parity case 155"); }
+    if sfc_case("XK [1080p]", "UK", "UK") != false { panic!("parity case 156"); }
+    if sfc_case("XK [1080p]", "", "DE,UK,US") != false { panic!("parity case 157"); }
+    if sfc_case("XK [1080p]", "DE", "UK") != false { panic!("parity case 158"); }
+    if sfc_case("XK [1080p]", "FR", "FR") != false { panic!("parity case 159"); }
+    if sfc_case("A1 [1080p]", "", "") != false { panic!("parity case 160"); }
+    if sfc_case("A1 [1080p]", "UK", "") != false { panic!("parity case 161"); }
+    if sfc_case("A1 [1080p]", "", "UK") != false { panic!("parity case 162"); }
+    if sfc_case("A1 [1080p]", "UK,US", "") != false { panic!("parity case 163"); }
+    if sfc_case("A1 [1080p]", "UK", "UK") != false { panic!("parity case 164"); }
+    if sfc_case("A1 [1080p]", "", "DE,UK,US") != false { panic!("parity case 165"); }
+    if sfc_case("A1 [1080p]", "DE", "UK") != false { panic!("parity case 166"); }
+    if sfc_case("A1 [1080p]", "FR", "FR") != false { panic!("parity case 167"); }
+    if sfc_case("1A [1080p]", "", "") != false { panic!("parity case 168"); }
+    if sfc_case("1A [1080p]", "UK", "") != false { panic!("parity case 169"); }
+    if sfc_case("1A [1080p]", "", "UK") != false { panic!("parity case 170"); }
+    if sfc_case("1A [1080p]", "UK,US", "") != false { panic!("parity case 171"); }
+    if sfc_case("1A [1080p]", "UK", "UK") != false { panic!("parity case 172"); }
+    if sfc_case("1A [1080p]", "", "DE,UK,US") != false { panic!("parity case 173"); }
+    if sfc_case("1A [1080p]", "DE", "UK") != false { panic!("parity case 174"); }
+    if sfc_case("1A [1080p]", "FR", "FR") != false { panic!("parity case 175"); }
+    if sfc_case("12 [1080p]", "", "") != false { panic!("parity case 176"); }
+    if sfc_case("12 [1080p]", "UK", "") != false { panic!("parity case 177"); }
+    if sfc_case("12 [1080p]", "", "UK") != false { panic!("parity case 178"); }
+    if sfc_case("12 [1080p]", "UK,US", "") != false { panic!("parity case 179"); }
+    if sfc_case("12 [1080p]", "UK", "UK") != false { panic!("parity case 180"); }
+    if sfc_case("12 [1080p]", "", "DE,UK,US") != false { panic!("parity case 181"); }
+    if sfc_case("12 [1080p]", "DE", "UK") != false { panic!("parity case 182"); }
+    if sfc_case("12 [1080p]", "FR", "FR") != false { panic!("parity case 183"); }
+}
+// ---- END GENERATED PARITY CASES ----
