@@ -2,10 +2,14 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-25 — `naming` (37/37, incl. 192 generated parity cases), `config`
-(CountryRule slice, 4/4) and `playlist` (M3U parse, 13/13) added and green. Full suite on
-Tower: `bazel test //...` → "Executed 6 out of 6 tests: 6 tests pass" (policy, media_url,
-pytext, naming, config, playlist); `bazel run //probe:probe` → ALL PASS.
+Last updated: 2026-12-25 — AnTT loop-invariant attempt DONE: the index-only cores of
+`starts_with`, `extract_quoted_attr`, `parse` and `contains_ignore_ascii_case` are now
+PROVED in the new `loopprobe` crate (see "Reviewer note (2026-12-25 14:40) — ATTEMPTED").
+Suite re-run green after the change: `bazel test //...` → "Executed 6 out of 6 tests:
+6 tests pass" (policy, media_url, pytext, naming, config, playlist); `bazel build
+//loopprobe` green; `bazel run //probe:probe` → ALL PASS. Earlier the same day: `naming`
+(37/37, incl. 192 generated parity cases), `config` (CountryRule slice, 4/4) and
+`playlist` (M3U parse, 13/13) added and green.
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -64,8 +68,9 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   `contains_ignore_ascii_case` (explicit index scan; `&str::windows` has no Rattle equivalent).
   Three `#[test]` unit tests mirror `src/pytext.rs`. Green on Tower (3 passed, 0 failed). The
   dead `strip_prefix` wrapper is intentionally omitted (nothing in `src/` calls it). No
-  `#[total]` yet — its termination / no-OOB obligation folds into the playlist-parser proof
-  (see "AnTT proofs required" #4).
+  `#[total]` in-crate yet — `contains_ignore_ascii_case`'s index-only core is proved in
+  `loopprobe` as `bytes_contains` (2026-12-25, see "AnTT proofs required" #4); `py_trim` /
+  `py_split_lines` keep the char-boundary scoping.
 - **`naming` crate complete and green** (`rattle/naming/`, 2026-12-25): port of the six naming
   functions pinned by `tests/fixtures/parity.json` — `safe_filename`, `parse_movie_name`,
   `parse_series_name`, `extract_season_episode`, `extract_content_id`, `extract_country_code`
@@ -172,6 +177,87 @@ Never claim something is unprovable without an attempt on record.
 After a milestone, just continue with the next item. End the run only when all is DONE or
 BLOCKED.
 
+## Reviewer note (2026-12-25 14:40) — ATTEMPTED: loop proofs SUCCEEDED (2026-12-25 ~16:45)
+
+The claim "the AnTT tactics cannot reach the parser/scan loops" was an assumption and is now
+**disproved for the index-only loops**. Attempt on record, exactly as asked:
+
+**What was built.** A separate scratch crate `rattle/loopprobe/` (kept out of the green
+`playlist` crate so a broken experiment could never regress the 72-test suite). It holds the
+index-only cores of the four loops, each `#[total]`, with `loop-<var>` invariants and
+decreasing measures in `loopprobe/proofs/Invariants.antt` (shape copied from
+`tests/programs/vec/app` and `tests/programs/counter`; default tactic `Lemmas.Auto` only —
+**no hand-written `grind_qf` answers were needed anywhere**):
+
+- `chars_start_with(lc: Vec<char>, pc: Vec<char>) -> bool` — the index-only core of
+  `playlist::starts_with` (the early `return false` rewritten as an `ok` seed, single exit).
+  Invariant `i ≤ length pc × i ≤ length lc`, measure `length pc - i`.
+- `attr_value_range(cs: Vec<char>, needle: Vec<char>) -> Option<(usize, usize)>` — the three
+  nested search loops of `playlist::extract_quoted_attr` (returns the capture range instead
+  of building a `String`, to avoid the String hidden-part problem). Invariants
+  `start ≤ length cs + 1`, `j ≤ length needle`, `k ≤ length cs`; measures
+  `length cs + 1 - start`, `length needle - j`, `length cs - k`.
+- `bytes_contains(hay: Vec<u8>, needle: Vec<u8>) -> bool` (+ helpers `ascii_lower`,
+  `byte_case_eq`) — the two nested loops of `pytext::contains_ignore_ascii_case`. Same
+  invariant/measure pair as `attr_value_range` (`i ≤ length hay + 1`, `j ≤ length needle`).
+- `parse_walk(lines: Vec<bool>) -> usize` — a faithful index-walk skeleton of the `parse`
+  line loop (same guard `index < lines.len()`, same +1/+2 step, same guarded double read;
+  `parse`'s `continue` restructured to `if/else`). Invariant `index ≤ length lines + 1`,
+  measure `length lines + 1 - index`.
+
+**The exact first failure and its diagnosis (the "attempt on record" the note asked for).**
+The first build of `attr_value_range` failed with:
+
+```
+goal loop-start-preserved, line 47 : attr_value_range.loop-start { ... }
+goal loop-start-smaller,  line 47 : (attr_value_range.loop-start-measure { ... })
+                                      < (attr_value_range.loop-start-measure { ... })
+found 1 error
+```
+
+This was a **false invariant, not a missing tactic**: `start ≤ length cs` is *false* when the
+needle is empty, because the generalized probe admits `needle.len() = 0` and with `n = 0` the
+guard `start + n <= cs.len()` still lets the last iteration push `start` to `cs.len() + 1`.
+(The real `extract_quoted_attr` always builds a needle of length ≥ 2 — `=` plus two quotes —
+but the probe was deliberately generalized.) Fixed by shifting the bound and measure by 1
+(`length cs + 1`), **not** by adding a `requires { needle.len() ≥ 2 }` precondition — the
+house rule forbids strengthening a `requires` to get a pass, and the `+1` version is true for
+every `n` including 0. Out-of-bounds safety does not depend on this invariant at all: it
+follows from the loop guard (`j < n` and `start + n ≤ cs.len()` give `start + j < cs.len()`).
+After the fix the build went green with the default tactic closing every nested-loop goal.
+
+**Negative controls (a green build alone does not show the proof was checked).** Each measure
+was deliberately broken (`λ now. length … - now.<var>` → `λ now. now.<var>`, an *increasing*
+measure) and the build was confirmed to FAIL on the corresponding goal, then restored:
+
+- `chars_start_with`: `loop-i-measure = λ now. now.i` → build fails on `goal loop-i-smaller`.
+- `attr_value_range`: `loop-start-measure = λ now. now.start` → fails on `loop-start-smaller`.
+- `bytes_contains`: `loop-i-measure = λ now. now.i` → fails on `goal loop-i-smaller` (exact
+  error: "`bytes_contains` has goals that its tactic doesn't prove … goal loop-i-smaller,
+  line 97").
+- `parse_walk`: `loop-index-measure = λ now. now.index` → fails on `goal loop-index-smaller`.
+
+All four restored → `bazel build //loopprobe` green again. So the termination + no-out-of-bounds
+discharge is real, not vacuous.
+
+**What is still open (honest scoping).** The *full* functions are not `#[total]` and are not
+proved: the `String`/`Vec` building around each core (needle construction, capture output,
+playlist assembly) and the `&str`→`chars()`/`as_bytes()` conversions are not spec'd by AnTT,
+and `py_trim`/`py_split_lines` still walk by `char` with char-boundary slicing (the
+`media_url` precedent). So the reworded claim is: **"the index-only loops are proved
+(termination + no-OOB, default tactic, negative-controlled); the String/Vec building around
+them is not spec'd by AnTT."** The old wording "the tactics cannot reach it" was wrong for the
+index arithmetic and has been corrected in `rattle/playlist/src/lib.rt` and
+`rattle/pytext/src/lib.rt` doc comments.
+
+**Suite impact:** none. `bazel test //...` re-run after the change → "Executed 6 out of 6
+tests: 6 tests pass"; `loopprobe` is a library with no tests, built green.
+
+**Follow-up (owner's call, not done here):** promote the proved cores into `playlist`/`pytext`
+and rewire the real functions to delegate to them (would put the proofs in the shipping crates
+rather than a scratch crate), or keep `loopprobe` as the record of the attempt. Left as-is to
+avoid regressing the green suite past the note's ~2-hour limit.
+
 ## Next (in order)
 
 1. ~~naming (sanitize)~~ — DONE and green (37/37, 2026-12-25); see "Done" above. Two
@@ -183,17 +269,18 @@ BLOCKED.
    "never \"\" / \".\" / \"..\"" clause).
 2. ~~playlist (M3U parse)~~ — DONE and green (13/13, 2026-12-25); see "Done" above. The two
    regexes were hand-rolled as `extract_quoted_attr` per this item's plan. The `#[total]`
-   termination / no-OOB proof was NOT attached: the body is string/`Vec<char>` reasoning the
-   tactics cannot reach (same scoping as `media_url`/`naming`); termination/no-OOB hold by
-   construction (index strictly increases, bounded by `lines.len()`; every access guarded) and
-   are pinned by the 13 tests. Recorded under "AnTT proofs required" below.
+   termination / no-OOB proof was originally NOT attached here ("the tactics cannot reach" —
+   reworded 2026-12-25 after the loopprobe attempt: the index-only cores ARE proved, see
+   "Reviewer note (2026-12-25 14:40) — ATTEMPTED"); termination/no-OOB for the full functions
+   hold by construction (index strictly increases, bounded by `lines.len()`; every access
+   guarded) and are pinned by the 13 tests. Recorded under "AnTT proofs required" below.
 3. ~~pytext~~ — DONE and green (3/3, 2026-12-25). `py_trim` / `py_split_lines` /
    `contains_ignore_ascii_case` ported with one unified char scan (no ASCII fast path needed);
    the dead `strip_prefix` is omitted. The `vec![]`+`assert_eq!`-on-`Vec` question is moot: the
    tests check `.len()` plus indexed elements instead (no `vec![]` anywhere). The `#[total]`
-   termination / no-OOB proof was deferred into the playlist-parser obligation and then scoped
-   honestly with it (see "AnTT proofs required" — by construction + tests; the tactics cannot
-   reach string/`Vec<char>` reasoning).
+   termination / no-OOB proof: `contains_ignore_ascii_case`'s index-only core is now PROVED
+   (`loopprobe::bytes_contains`, 2026-12-25); `py_trim`/`py_split_lines` keep the char-boundary
+   scoping (see "AnTT proofs required" and the pytext doc comment).
 4. **paths, config** — path joining, env parsing + validation. (media_url is DONE.)
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
    http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
@@ -217,17 +304,24 @@ BLOCKED.
   unproved" rule the tests stay (generated parity cases + engine tests pin the actual oracle
   behaviour, including the `..` passthrough) and this entry records the clause as
   unproved / unachievable without breaking parity.
-- parser + UTF-8 checker terminate, no out-of-bounds indexing → PARTIALLY ADDRESSED, then
-  SCOPED HONESTLY for the parser (2026-12-25). "The parser" is `playlist::parse`
-  (src/playlist.rs:47) — now ported (`rattle/playlist/`, 13/13 tests). No `#[total]` is
-  attached: the body is string/`Vec<char>` reasoning the tactics cannot reach (the `media_url`
-  precedent). Termination/no-OOB hold by construction — `index` strictly increases each
-  iteration and is bounded by `lines.len()`; every access is guarded by the loop condition or
-  an explicit bounds check — and the 13 tests pin behaviour (including the trailing-entry and
-  non-EXTINF edge cases). `pytext::py_split_lines` (the line source) keeps the same scoping;
-  its tests are green meanwhile. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is
-  still NOT YET — it moves with the http crate (item 5). DESIGN.md:240-242's "loop invariants
-  for parsers" remain the route if a future AnTT version can reach string reasoning.
+- parser + UTF-8 checker terminate, no out-of-bounds indexing → INDEX-ONLY CORES PROVED
+  (2026-12-25, `loopprobe` crate); full functions still scoped honestly. "The parser" is
+  `playlist::parse` (src/playlist.rs:47) — ported (`rattle/playlist/`, 13/13 tests). The
+  reviewer's 2026-12-25 14:40 note asked us to try loop invariants before writing the parser
+  off as "out of reach"; we did (full record + exact first error + four negative controls under
+  "Reviewer note (2026-12-25 14:40) — ATTEMPTED"). Result: the **index-only** loops are
+  `#[total]` and PROVED in `rattle/loopprobe/` — `chars_start_with` (starts_with),
+  `attr_value_range` (extract_quoted_attr's three nested loops), `bytes_contains`
+  (contains_ignore_ascii_case), `parse_walk` (parse's line-loop index walk) — each with
+  `loop-<var>` invariants + decreasing measures, discharged by the default tactic, and each
+  negative-controlled (breaking a measure fails the build on its `-smaller` goal). What is
+  still NOT proved is the `String`/`Vec` building around those cores and the `&str`→char/byte
+  conversions (AnTT does not spec them), and `py_trim`/`py_split_lines` still walk by `char`
+  with char-boundary slicing (the `media_url` precedent). So termination/no-OOB for the full
+  functions hold by construction + the proved index arithmetic + the 13 tests; the old "the
+  tactics cannot reach it" wording was wrong for the index arithmetic and is corrected in the
+  playlist/pytext doc comments. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is
+  still NOT YET — it moves with the http crate (item 5).
 
 Do not weaken a contract, add an axiom, use `proved = False`, or skip a test to get green.
 List unproved items here honestly. IO code is not proved.
@@ -249,17 +343,28 @@ List unproved items here honestly. IO code is not proved.
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
   naming unit tests: 37/37 pass; config: 4/4; playlist: 13/13 (`bazel test //...` → "Executed
   6 out of 6 tests: 6 tests pass", re-run this session; see Test commands).
-- naming/config/playlist: TESTED, not proved — scoping decisions recorded under "AnTT proofs
-  required" above (string/char-class reasoning is out of AnTT's reach; the oracle pins the
-  behaviour through the 192 generated parity cases plus hand-written engine/coverage/regression
-  and parser tests).
-- Port-specific proofs (sanitize, parser/UTF-8 termination): SCOPED HONESTLY, not AnTT targets
-  (see "AnTT proofs required" above — the sanitize clause is unachievable without breaking
-  parity; parser termination/no-OOB holds by construction + 13 tests; Utf8Stream is pending
-  the http crate). Sibling DESIGN.md:307 warns "Library contracts mostly missing → can't prove
-  properties that depend on std internals", and DESIGN.md:240-242 calls for "loop invariants
-  for parsers" — hand-written loop invariants, not just the auto tactic, are the route if a
-  future AnTT version can reach string reasoning.
+- naming/config/playlist: TESTED, not proved as whole functions — scoping decisions recorded
+  under "AnTT proofs required" above (the oracle pins the behaviour through the 192 generated
+  parity cases plus hand-written engine/coverage/regression and parser tests). NOTE: the
+  "string/char-class reasoning is out of AnTT's reach" wording was correct for `naming`
+  (regex/char-class matching) and `media_url` (char-boundary slicing), but was WRONG for the
+  index-only loops — see the loopprobe entry below.
+- **loopprobe index-only loop cores: PROVED (2026-12-25).** `chars_start_with`,
+  `attr_value_range`, `bytes_contains`, `parse_walk` are `#[total]` with hand-stated
+  `loop-<var>` invariants + decreasing measures; the default tactic (Lemmas.Auto) discharges
+  every goal (no hand-written `grind_qf` answers), and each measure was negative-controlled
+  (broken measure → build fails on the `-smaller` goal → restored → green). Full record, the
+  exact first-failure error and the `+1`-invariant diagnosis are under "Reviewer note
+  (2026-12-25 14:40) — ATTEMPTED". Still open: the `String`/`Vec` building around the cores,
+  the `&str` conversions, `py_trim`/`py_split_lines` char-boundary slicing, and `Utf8Stream`
+  (pending the http crate).
+- Port-specific proofs (sanitize, parser/UTF-8 termination): sanitize SCOPED HONESTLY (the
+  clause is unachievable without breaking parity — `safe_filename("..") == ".."` is pinned by
+  parity.json); parser termination/no-OOB now has its index arithmetic PROVED (loopprobe) with
+  the rest held by construction + 13 tests; Utf8Stream pending the http crate. Sibling
+  DESIGN.md:307 warns "Library contracts mostly missing → can't prove properties that depend
+  on std internals" — that still applies to the String/Vec building, but NOT to the index
+  arithmetic, which hand-written loop invariants do reach (proven this session).
 
 ## Regressions
 
@@ -273,7 +378,7 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy media_url pytext naming config playlist | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar czf - policy media_url pytext naming config playlist loopprobe | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
@@ -288,4 +393,11 @@ List unproved items here honestly. IO code is not proved.
   `python3 rattle/naming/tools/gen_parity.py` — extracts all 18 patterns verbatim and all 192
   naming fixture cases into the two marker-delimited generated sections of
   `rattle/naming/src/lib.rt`; idempotent (verified byte-identical re-run).
+- Loop-proof crate (no tests; theorem-checked library): `ssh tower 'docker exec -w
+  /work/m3u-to-strm rattle-build bash -c "export PATH=/root/.cargo/bin:/usr/local/bin:\$PATH;
+  bazel build //loopprobe 2>&1 | tail -3"'` → "Build completed successfully, 3 total actions".
+  Negative control: break a `loop-<var>-measure` in `loopprobe/proofs/Invariants.antt` (make
+  it increase, e.g. `λ now. now.i`) → the build must fail on that loop's `-smaller` goal;
+  restore afterwards. Keep backups OUT of `proofs/` (only `.antt` files allowed there — a
+  stray `.bak` fails `_check_proofs_folder()`); use `/tmp`.
 - `bazel run //probe:probe` → "ALL PASS".

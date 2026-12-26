@@ -98,7 +98,8 @@ max = record { returns = λ known. elim known.if-x-y.branch [ inl way ↦ grind_
 - `prove! { fact };` in a function body adds a named goal `known.prove` for later goals.
 - Loop invariants and termination measures live in `proofs/Invariants.antt`
   (REFERENCE.md "a-loop" has a full example). This is where the playlist parser's
-  termination proof goes.
+  termination proof goes — working examples: `rattle/loopprobe/proofs/Invariants.antt`
+  (index-only cores) and `tests/programs/{counter,vec/app}/proofs/Invariants.antt`.
 - First two lines of every proof file (`from RattleGenerated.Prelude use ThisTarget`,
   `mod proofs ⦃this_target : ThisTarget⦄ where`) and the `{𝓁}` level parameter are
   boilerplate; the crate name appears in `Rattle.<crate>.crate.needs`.
@@ -133,4 +134,20 @@ record it honestly in STATUS.md — do not weaken the contract to close it.
 
 ## Status
 
-No proofs written yet. Nothing proved; nothing weakened.
+As of 2026-12-25 (see handoff/STATUS.md for the full record):
+
+- PROVED: `policy::next_wait` both bounds + `too_many_orphans` (in-crate `#[total]`,
+  `proofs/Lib.antt`).
+- PROVED (index-only loop cores, scratch crate `rattle/loopprobe/`): `chars_start_with`
+  (playlist `starts_with`), `attr_value_range` (extract_quoted_attr's nested search loops),
+  `bytes_contains` (pytext `contains_ignore_ascii_case`), `parse_walk` (playlist `parse`
+  line-loop index walk). Each `#[total]` with `loop-<var>` invariants + decreasing measures,
+  default tactic only, each negative-controlled. Required-proof #4's index arithmetic is
+  discharged; the `String`/`Vec` building around the cores and `Utf8Stream` remain open.
+- NOT proved (scoped honestly): naming sanitisation (`safe_filename("..") == ".."` is pinned
+  by parity.json — clause unachievable without breaking parity), `py_trim`/`py_split_lines`
+  char-boundary slicing, `media_url` char-boundary reasoning, all IO crates.
+
+Nothing weakened: no `requires` was strengthened, no `proved = False`/axioms added. The one
+near-miss (a false `start ≤ length cs` invariant for empty needles) was fixed by weakening the
+*invariant* to the true `start ≤ length cs + 1`, not by touching a contract.
