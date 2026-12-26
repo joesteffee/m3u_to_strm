@@ -1,0 +1,786 @@
+#![dialect(Rust)]
+
+//! httpcommon — pure HTTP/1.1 support logic shared by httpserver and httpclient.
+//!
+//! Ports from the Rust reference (`~/projects/iptv-proxy-rust/src`):
+//!
+//!   * `url.rs` — the small URL type. Mirrors Go's `net/url` in the two ways
+//!     that matter for output compatibility: the escaped path is preserved
+//!     verbatim when it is re-printed, and a URL rebuilt without a query
+//!     drops the query, exactly like `replaceURL` does.
+//!   * `handlers/mod.rs` — the `Range` header parse/resolve pair, with Go
+//!     `ServeContent` single-range semantics (multi-range requests are
+//!     rejected outright).
+//!
+//! HTTP/1.1 message types and header parsing land with `httpserver` (M2),
+//! where the socket-facing shapes get decided; this crate stays pure logic
+//! and depends on nothing but std.
+//!
+//! Documented deviations from the reference:
+//!
+//!   * No `fmt::Display` impl; [`Url::to_url_string`] builds the printed form.
+//!   * [`decode`] emits an invalid `%` escape verbatim and advances past the
+//!     `%`. The reference's run-scanning fallback would spin forever on
+//!     input like `%zz` or a trailing `%`; the verbatim form is the
+//!     behaviour its own doc comment claims.
+//!   * Error strings reproduce the reference's `parse "input": reason` shape
+//!     with plain quoting instead of `{:?}` Debug escaping.
+//!   * ASCII lowercasing is hand-rolled so the crate leans on no case APIs.
+
+// --------------------------------------------------------------------- URL
+
+/// A parsed absolute URL. Field semantics mirror the reference `url.rs`.
+pub struct Url {
+    pub scheme: String,
+    /// Raw user info as it appeared (`user`, or `user:pass`), percent-encoded.
+    pub userinfo: Option<String>,
+    pub host: String,
+    /// Port including the leading colon, or empty.
+    pub port: String,
+    /// Escaped path, always starting with `/` when there is an authority.
+    pub path: String,
+    pub query: Option<String>,
+}
+
+/// A decoded query key/value pair.
+pub struct QueryPair {
+    pub key: String,
+    pub value: String,
+}
+
+/// Builds a `parse "input": reason` error string.
+fn url_err(input: &str, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("parse ");
+    out.push('"');
+    out.push_str(input);
+    out.push('"');
+    out.push_str(": ");
+    out.push_str(reason);
+    out
+}
+
+/// ASCII-lowercase copy; hand-rolled so the crate leans on no case APIs.
+fn lower_ascii(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code >= 65 && code <= 90 {
+            match char::from_u32(code + 32) {
+                Some(lower) => out.push(lower),
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn all_ascii_digits(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !is_digit_byte(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Url {
+    /// Parses an absolute URL. Errors mirror the cases `url.Parse` rejects:
+    /// a missing scheme, an illegal character, or a non-numeric port.
+    pub fn parse(input: &str) -> Result<Url, String> {
+        let ib = input.as_bytes();
+        let mut i = 0;
+        while i < ib.len() {
+            let b = ib[i];
+            if b <= 0x20 || b == 0x7f {
+                return Err(url_err(input, "net/url: invalid control character in URL"));
+            }
+            i += 1;
+        }
+
+        let colon = match input.find(':') {
+            Some(c) => c,
+            None => return Err(url_err(input, "relative URL without a base")),
+        };
+
+        let scheme = &input[..colon];
+        let sb = scheme.as_bytes();
+        let mut scheme_ok = sb.len() > 0;
+        if scheme_ok {
+            let first = sb[0];
+            let first_alpha = (first >= b'a' && first <= b'z') || (first >= b'A' && first <= b'Z');
+            scheme_ok = first_alpha;
+        }
+        if scheme_ok {
+            let mut k = 0;
+            while k < sb.len() {
+                let c = sb[k];
+                let ok = (c >= b'a' && c <= b'z')
+                    || (c >= b'A' && c <= b'Z')
+                    || is_digit_byte(c)
+                    || c == b'+'
+                    || c == b'-'
+                    || c == b'.';
+                if !ok {
+                    scheme_ok = false;
+                    k = sb.len();
+                }
+                k += 1;
+            }
+        }
+        if !scheme_ok {
+            return Err(url_err(input, "first path segment in URL cannot contain colon"));
+        }
+
+        let rest = &input[colon + 1..];
+
+        // `scheme://authority/path?query`; without the `//` the remainder is
+        // an opaque path.
+        let (authority, path_and_query) = match rest.strip_prefix("//") {
+            Some(after) => {
+                // The earliest of '/', '?', '#' ends the authority.
+                let mut end = after.len();
+                match after.find('/') {
+                    Some(p) => {
+                        if p < end {
+                            end = p;
+                        }
+                    }
+                    None => {}
+                }
+                match after.find('?') {
+                    Some(p) => {
+                        if p < end {
+                            end = p;
+                        }
+                    }
+                    None => {}
+                }
+                match after.find('#') {
+                    Some(p) => {
+                        if p < end {
+                            end = p;
+                        }
+                    }
+                    None => {}
+                }
+                (&after[..end], &after[end..])
+            }
+            None => ("", rest),
+        };
+
+        let userinfo: Option<&str> = match authority.rfind('@') {
+            Some(at) => Some(&authority[..at]),
+            None => None,
+        };
+        let hostport = match authority.rfind('@') {
+            Some(at) => &authority[at + 1..],
+            None => authority,
+        };
+
+        let (host, port) = split_host_port(hostport)?;
+
+        let (path, query) = match path_and_query.find('?') {
+            Some(q) => {
+                let p = &path_and_query[..q];
+                let after_q = &path_and_query[q + 1..];
+                let qq: Option<String> = if after_q.is_empty() {
+                    None
+                } else {
+                    Some(after_q.to_string())
+                };
+                (p, qq)
+            }
+            None => (path_and_query, None),
+        };
+
+        // Drop the fragment: nothing downstream uses it and it would leak
+        // into a request line.
+        let path2 = match path.find('#') {
+            Some(h) => &path[..h],
+            None => path,
+        };
+
+        let userinfo_field: Option<String> = match userinfo {
+            Some(u) => {
+                if u.is_empty() {
+                    None
+                } else {
+                    Some(u.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let path_field = if path2.is_empty() && !hostport.is_empty() {
+            "/".to_string()
+        } else {
+            path2.to_string()
+        };
+
+        Ok(Url {
+            scheme: lower_ascii(scheme),
+            userinfo: userinfo_field,
+            host: host.to_string(),
+            port: port,
+            path: path_field,
+            query: query,
+        })
+    }
+
+    /// `host` without any port.
+    pub fn host_only(&self) -> &str {
+        &self.host
+    }
+
+    /// Last path segment, matching Go's `path.Base` for the shapes playlists
+    /// contain.
+    pub fn base(&self) -> &str {
+        let trimmed = self.path.trim_end_matches('/');
+        match trimmed.rfind('/') {
+            Some(slash) => &trimmed[slash + 1..],
+            None => {
+                if trimmed.is_empty() {
+                    "/"
+                } else {
+                    trimmed
+                }
+            }
+        }
+    }
+
+    /// Query pairs in source order, percent-decoded like `url.Values`.
+    pub fn query_pairs(&self) -> Vec<QueryPair> {
+        match &self.query {
+            Some(query) => parse_query(query),
+            None => Vec::new(),
+        }
+    }
+
+    /// The printed form: scheme, user info, host, port, path, query. A URL
+    /// rebuilt without a query drops it, exactly like `replaceURL` does.
+    pub fn to_url_string(&self) -> String {
+        let mut out = String::new();
+        out.push_str(self.scheme.as_str());
+        out.push_str("://");
+        match &self.userinfo {
+            Some(u) => {
+                out.push_str(u.as_str());
+                out.push('@');
+            }
+            None => {}
+        }
+        out.push_str(self.host.as_str());
+        out.push_str(self.port.as_str());
+        out.push_str(self.path.as_str());
+        match &self.query {
+            Some(q) => {
+                out.push('?');
+                out.push_str(q.as_str());
+            }
+            None => {}
+        }
+        out
+    }
+}
+
+fn split_host_port(hostport: &str) -> Result<(String, String), String> {
+    match hostport.strip_prefix('[') {
+        Some(stripped) => {
+            let end = match stripped.find(']') {
+                Some(e) => e,
+                None => return Err(url_err(hostport, "missing ']' in host")),
+            };
+            // Keep both brackets in the host.
+            let host = &hostport[..end + 2];
+            let rest = &stripped[end + 1..];
+            let port = match rest.strip_prefix(':') {
+                Some(p) => p,
+                None => "",
+            };
+            if !port.is_empty() && !all_ascii_digits(port) {
+                return Err(url_err(hostport, "invalid port"));
+            }
+            let port_field = if port.is_empty() {
+                String::new()
+            } else {
+                format!(":{}", port)
+            };
+            return Ok((host.to_string(), port_field));
+        }
+        None => {}
+    }
+
+    match hostport.rfind(':') {
+        Some(colon) => {
+            let port = &hostport[colon + 1..];
+            if port.is_empty() {
+                return Ok((hostport[..colon].to_string(), String::new()));
+            }
+            if !all_ascii_digits(port) {
+                return Err(url_err(hostport, "invalid port"));
+            }
+            Ok((hostport[..colon].to_string(), format!(":{}", port)))
+        }
+        None => Ok((hostport.to_string(), String::new())),
+    }
+}
+
+/// Splits a query string into decoded pairs, treating `+` as a space like
+/// `net/url` does.
+pub fn parse_query(query: &str) -> Vec<QueryPair> {
+    let mut out: Vec<QueryPair> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        match pair.split_once('=') {
+            Some((k, v)) => out.push(QueryPair {
+                key: decode(k),
+                value: decode(v),
+            }),
+            None => out.push(QueryPair {
+                key: decode(pair),
+                value: String::new(),
+            }),
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// Percent-decodes a query component, mapping `+` to a space. Invalid escapes
+/// are kept verbatim, which is what `net/url` does for query values it cannot
+/// decode.
+pub fn decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1]);
+            let lo = hex_val(bytes[i + 2]);
+            match hi {
+                Some(h) => match lo {
+                    Some(l) => {
+                        let value = h * 16 + l;
+                        // Only emit the byte as UTF-8 when it forms a valid
+                        // sequence on its own; otherwise keep the escape so
+                        // round-tripping stays lossless.
+                        if (value & 0x80) == 0 {
+                            match char::from_u32(value as u32) {
+                                Some(ch) => out.push(ch),
+                                None => {}
+                            }
+                        } else {
+                            out.push('%');
+                            match char::from_u32(bytes[i + 1] as u32) {
+                                Some(ch) => out.push(ch),
+                                None => {}
+                            }
+                            match char::from_u32(bytes[i + 2] as u32) {
+                                Some(ch) => out.push(ch),
+                                None => {}
+                            }
+                        }
+                        i += 3;
+                    }
+                    None => {
+                        // Valid `%` but a non-hex second digit: keep verbatim.
+                        out.push('%');
+                        match char::from_u32(bytes[i + 1] as u32) {
+                            Some(ch) => out.push(ch),
+                            None => {}
+                        }
+                        match char::from_u32(bytes[i + 2] as u32) {
+                            Some(ch) => out.push(ch),
+                            None => {}
+                        }
+                        i += 3;
+                    }
+                },
+                None => {
+                    // Not an escape at all: keep the `%` and move past it.
+                    out.push('%');
+                    i += 1;
+                }
+            }
+        } else if b == b'+' {
+            out.push(' ');
+            i += 1;
+        } else {
+            // Copy the next run of plain bytes.
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'%' && bytes[i] != b'+' {
+                i += 1;
+            }
+            if i == start {
+                // A lone `%` with no room for an escape: keep it verbatim.
+                out.push('%');
+                i += 1;
+            } else {
+                out.push_str(&input[start..i]);
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------- Range
+
+/// A parsed byte range, with the reference's marker conventions:
+/// `start == u64::MAX` means "the last `end` bytes" (suffix form), and
+/// `end == u64::MAX` means open-ended (`bytes=start-`).
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Parses `bytes=start-end`, including the open-ended and suffix forms.
+/// Only single ranges are accepted, like Go's `ServeContent`, which ignores
+/// multi-range requests.
+pub fn parse_range(value: &str) -> Option<ByteRange> {
+    let spec = match value.trim().strip_prefix("bytes=") {
+        Some(s) => s,
+        None => return None,
+    };
+    if spec.contains(',') {
+        return None;
+    }
+    let split = match spec.split_once('-') {
+        Some(p) => p,
+        None => return None,
+    };
+    let (s_txt, e_txt) = split;
+    let start = s_txt.trim();
+    let end = e_txt.trim();
+
+    if !start.is_empty() && !end.is_empty() {
+        let ps: Result<u64, _> = start.parse();
+        let pe: Result<u64, _> = end.parse();
+        match ps {
+            Ok(sv) => match pe {
+                Ok(ev) => {
+                    if ev < sv {
+                        None
+                    } else {
+                        Some(ByteRange { start: sv, end: ev })
+                    }
+                }
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    } else if !start.is_empty() {
+        let ps: Result<u64, _> = start.parse();
+        match ps {
+            Ok(sv) => Some(ByteRange {
+                start: sv,
+                end: u64::MAX,
+            }),
+            Err(_) => None,
+        }
+    } else if !end.is_empty() {
+        let pe: Result<u64, _> = end.parse();
+        match pe {
+            Ok(n) => {
+                if n == 0 {
+                    None
+                } else {
+                    // Suffix marker, resolved by the caller against the file size.
+                    Some(ByteRange {
+                        start: u64::MAX,
+                        end: n,
+                    })
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Turns a parsed range into concrete byte bounds against a file of `length`
+/// bytes. The `(u64::MAX, n)` marker means "the last n bytes".
+pub fn resolve_range(range: Option<ByteRange>, length: u64) -> ByteRange {
+    let last = length.saturating_sub(1);
+    let whole = ByteRange { start: 0, end: last };
+    match range {
+        Some(r) => {
+            if r.start == u64::MAX && r.end > 0 {
+                let start = length.saturating_sub(r.end);
+                ByteRange { start: start, end: last }
+            } else if r.start < length {
+                let end = if r.end < last { r.end } else { last };
+                ByteRange { start: r.start, end: end }
+            } else {
+                // Unsatisfiable start falls back to the whole file, like Go
+                // ignoring the range.
+                whole
+            }
+        }
+        None => whole,
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+#[cfg(test)]
+fn expect_range(r: Option<ByteRange>, start: u64, end: u64, tag: &str) {
+    match r {
+        Some(x) => {
+            if x.start != start || x.end != end {
+                panic!("{}: got ({}, {}), want ({}, {})", tag, x.start, x.end, start, end);
+            }
+        }
+        None => panic!("{}: expected a range", tag),
+    }
+}
+
+#[cfg(test)]
+fn expect_no_range(r: Option<ByteRange>, tag: &str) {
+    match r {
+        Some(_) => panic!("{}: expected no range", tag),
+        None => {}
+    }
+}
+
+#[test]
+fn parses_absolute_urls() {
+    let url = match Url::parse("http://example.com:8080/live/u/p/12.ts?x=1") {
+        Ok(u) => u,
+        Err(e) => panic!("parse failed: {}", e),
+    };
+    if url.scheme.as_str() != "http" {
+        panic!("scheme");
+    }
+    if url.host.as_str() != "example.com" {
+        panic!("host");
+    }
+    if url.port.as_str() != ":8080" {
+        panic!("port");
+    }
+    if url.path.as_str() != "/live/u/p/12.ts" {
+        panic!("path");
+    }
+    match &url.query {
+        Some(q) => {
+            if q.as_str() != "x=1" {
+                panic!("query");
+            }
+        }
+        None => panic!("query missing"),
+    }
+    if url.base() != "12.ts" {
+        panic!("base");
+    }
+}
+
+#[test]
+fn keeps_userinfo_and_ipv6_hosts() {
+    let mut url_str = String::new();
+    url_str.push_str("https://a");
+    url_str.push(':');
+    url_str.push('b');
+    url_str.push_str("@[::1]:9000/x");
+    let url = match Url::parse(url_str.as_str()) {
+        Ok(u) => u,
+        Err(e) => panic!("parse failed: {}", e),
+    };
+    match &url.userinfo {
+        Some(u) => {
+            if u.as_str() != "a:b" {
+                let ub = u.as_bytes();
+                let mut desc = String::new();
+                let mut k = 0;
+                while k < ub.len() {
+                    match char::from_u32(ub[k] as u32) {
+                        Some(ch) => desc.push(ch),
+                        None => desc.push('?'),
+                    }
+                    k += 1;
+                }
+                panic!(
+                    "userinfo: got [{}] len={} full [{}]",
+                    desc,
+                    ub.len(),
+                    url.to_url_string()
+                );
+            }
+        }
+        None => panic!("userinfo missing, full [{}]", url.to_url_string()),
+    }
+    if url.host.as_str() != "[::1]" {
+        panic!("host");
+    }
+    if url.port.as_str() != ":9000" {
+        panic!("port");
+    }
+    if url.to_url_string().as_str() != url_str.as_str() {
+        panic!("round trip: {}", url.to_url_string());
+    }
+}
+
+#[test]
+fn escaped_paths_survive_round_trips() {
+    let url = match Url::parse("http://h/a%20b/c%2Fd") {
+        Ok(u) => u,
+        Err(e) => panic!("parse failed: {}", e),
+    };
+    if url.path.as_str() != "/a%20b/c%2Fd" {
+        panic!("path");
+    }
+    if url.to_url_string().as_str() != "http://h/a%20b/c%2Fd" {
+        panic!("round trip: {}", url.to_url_string());
+    }
+}
+
+#[test]
+fn rejects_the_cases_net_url_rejects() {
+    match Url::parse("not a url") {
+        Ok(_) => panic!("should reject missing scheme"),
+        Err(_) => {}
+    }
+    match Url::parse("http://host:port/x") {
+        Ok(_) => panic!("should reject non-numeric port"),
+        Err(_) => {}
+    }
+    match Url::parse("/just/a/path") {
+        Ok(_) => panic!("should reject relative path"),
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn base_matches_go_path_base() {
+    let a = Url::parse("http://h/a/b/").unwrap();
+    if a.base() != "b" {
+        panic!("trailing slash");
+    }
+    let b = Url::parse("http://h/").unwrap();
+    if b.base() != "/" {
+        panic!("root");
+    }
+    let c = Url::parse("http://h/x.ts").unwrap();
+    if c.base() != "x.ts" {
+        panic!("plain");
+    }
+}
+
+#[test]
+fn query_pairs_decode_plus_and_percent() {
+    let url = Url::parse("http://h/?a=b%20c&d=e+f&flag=").unwrap();
+    let pairs = url.query_pairs();
+    if pairs.len() != 3 {
+        panic!("pair count: {}", pairs.len());
+    }
+    if pairs[0].key.as_str() != "a" || pairs[0].value.as_str() != "b c" {
+        panic!("pair 0");
+    }
+    if pairs[1].key.as_str() != "d" || pairs[1].value.as_str() != "e f" {
+        panic!("pair 1");
+    }
+    if pairs[2].key.as_str() != "flag" || pairs[2].value.as_str() != "" {
+        panic!("pair 2");
+    }
+}
+
+#[test]
+fn decode_keeps_invalid_escapes_verbatim() {
+    // The reference's run scanner would spin forever here; the port keeps the
+    // escape verbatim and moves on (documented deviation).
+    if decode("%zz").as_str() != "%zz" {
+        panic!("invalid hex kept: {}", decode("%zz"));
+    }
+    if decode("a%").as_str() != "a%" {
+        panic!("trailing percent kept: {}", decode("a%"));
+    }
+    if decode("%41").as_str() != "A" {
+        panic!("valid escape decoded");
+    }
+    // High bytes stay escaped so round-tripping is lossless.
+    if decode("%c3%a9").as_str() != "%c3%a9" {
+        panic!("high byte kept escaped: {}", decode("%c3%a9"));
+    }
+    if decode("plain/path.txt").as_str() != "plain/path.txt" {
+        panic!("plain run copied");
+    }
+}
+
+#[test]
+fn range_parsing() {
+    expect_range(parse_range("bytes=0-49"), 0, 49, "closed");
+    expect_range(parse_range("bytes=100-"), 100, u64::MAX, "open-ended");
+    expect_range(parse_range("bytes=-200"), u64::MAX, 200, "suffix");
+    expect_no_range(parse_range("bytes=50-10"), "reversed");
+    expect_no_range(parse_range("bytes=0-1,5-9"), "multi-range");
+    expect_no_range(parse_range("items=0-1"), "wrong unit");
+}
+
+#[test]
+fn ranges_resolve_against_the_file_length() {
+    let whole = ByteRange { start: 0, end: 99 };
+    expect_range(Some(resolve_range(None, 100)), whole.start, whole.end, "none");
+
+    let open = ByteRange { start: 0, end: u64::MAX };
+    expect_range(Some(resolve_range(Some(open), 100)), 0, 99, "open at 0");
+
+    let open50 = ByteRange { start: 50, end: u64::MAX };
+    expect_range(Some(resolve_range(Some(open50), 100)), 50, 99, "open at 50");
+
+    let over = ByteRange { start: 50, end: 5000 };
+    expect_range(Some(resolve_range(Some(over), 100)), 50, 99, "end clamped");
+
+    let suffix = ByteRange {
+        start: u64::MAX,
+        end: 20,
+    };
+    expect_range(Some(resolve_range(Some(suffix), 100)), 80, 99, "suffix");
+
+    // Unsatisfiable start falls back to the whole file, like Go ignoring the range.
+    let far = ByteRange { start: 500, end: u64::MAX };
+    expect_range(Some(resolve_range(Some(far), 100)), 0, 99, "unsatisfiable");
+
+    expect_range(Some(resolve_range(None, 0)), 0, 0, "empty file");
+}
+
+#[test]
+fn control_characters_rejected() {
+    let mut bad = String::new();
+    bad.push_str("http://a");
+    match char::from_u32(1) {
+        Some(ch) => bad.push(ch),
+        None => panic!("control char not representable"),
+    }
+    bad.push_str("b");
+    match Url::parse(bad.as_str()) {
+        Ok(_) => panic!("control character must be rejected"),
+        Err(e) => {
+            if !e.contains("invalid control character") {
+                panic!("wrong error: {}", e);
+            }
+        }
+    }
+}

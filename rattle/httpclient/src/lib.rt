@@ -1,0 +1,1611 @@
+#![dialect(Rust)]
+
+// httpclient: a minimal HTTP/1.1 client over raw TCP (milestone M2).
+//
+// The Rust reference (src/http.rs) is reqwest-based; this crate reproduces
+// the wire behaviour the proxy actually depends on, by hand:
+//
+//   * No TLS: production upstream is plain http:// (backup1.example), so
+//     https:// URLs are rejected with an error instead of dialed. TLS is a
+//     documented gap, not a silent mismatch.
+//   * Requests send `Connection: close` and the response is read to EOF.
+//     The reference reuses pooled connections; the bytes the upstream sees
+//     differ only in that header, and playlist/VOD payloads are identical.
+//   * No Accept-Encoding: the reference never enabled gzip either (Cargo
+//     features confirm), so no compression header is sent.
+//   * io::Error is surfaced as ClientError { detail: String } with a
+//     message() accessor, because Rattle error plumbing prefers named
+//     structs over Display requirements (same pattern as config/rewrite).
+//   * Redirects: followed up to max_redirects hops. Absolute, root-relative
+//     and same-directory-relative Location values are resolved by hand
+//     (resolve_location), mirroring reqwest's default limited(10) policy.
+//   * Dialing prefers IPv6 and falls back to IPv4 (see dial). The standard
+//     library tries addresses in DNS order, which is IPv4 first, and only
+//     moves on when the connection itself fails. A provider that accepts
+//     IPv4 connections but answers them with 403 never got an IPv6 try.
+//
+// Only constructs already proven in this workspace are used: match arms,
+// explicit loops, String push/push_str, computed slices, single-arg
+// format!/, multi-arg panic!, String::from_utf8, typed parse::<u16>.
+// Sockets are legal here because #![dialect(Rust)] sets
+// unconfined_by_default (compiler/resolve/src/collect/options.rt:88).
+
+use httpcommon::Url;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::thread;
+use std::time::Duration;
+
+/// Client-side failure: one human-readable detail line.
+pub struct ClientError {
+    pub detail: String,
+}
+
+impl ClientError {
+    pub fn new(detail: String) -> ClientError {
+        ClientError { detail: detail }
+    }
+
+    pub fn message(&self) -> &str {
+        self.detail.as_str()
+    }
+}
+
+/// One response header, name and value already trimmed.
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// A parsed HTTP response: status line, headers, body bytes.
+pub struct Response {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// Case-insensitive header lookup; first match wins.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut i = 0usize;
+        while i < self.headers.len() {
+            if self.headers[i].name.as_str().eq_ignore_ascii_case(name) {
+                return Some(self.headers[i].value.as_str());
+            }
+            i = i + 1;
+        }
+        None
+    }
+}
+
+/// GET `url` and return the parsed response, following up to 10 redirects
+/// (the reference client's reqwest policy).
+pub fn get(url: &str, timeout_secs: u64) -> Result<Response, ClientError> {
+    let extra: Vec<Header> = Vec::new();
+    get_with_redirects(url, timeout_secs, 10, &extra)
+}
+
+/// GET with caller-supplied request headers (e.g. a custom User-Agent for
+/// Xtream API calls), following up to 10 redirects.
+pub fn get_with_headers(
+    url: &str,
+    timeout_secs: u64,
+    extra: &Vec<Header>,
+) -> Result<Response, ClientError> {
+    get_with_redirects(url, timeout_secs, 10, extra)
+}
+
+/// GET `url`, following at most `max_redirects` hops before erroring.
+pub fn get_with_redirects(
+    url: &str,
+    timeout_secs: u64,
+    max_redirects: usize,
+    extra: &Vec<Header>,
+) -> Result<Response, ClientError> {
+    let mut current: String = url.to_string();
+    let mut hops: usize = 0;
+    loop {
+        let resp = match fetch_once(current.as_str(), timeout_secs, extra) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        let status = resp.status;
+        let is_redirect =
+            status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if is_redirect {
+            let mut loc = String::new();
+            let mut have_loc = false;
+            match resp.header("location") {
+                Some(v) => {
+                    loc.push_str(v);
+                    have_loc = true;
+                }
+                None => {}
+            }
+            if !have_loc {
+                return Err(ClientError::new(
+                    "redirect without a Location header".to_string(),
+                ));
+            }
+            if hops >= max_redirects {
+                return Err(ClientError::new("too many redirects".to_string()));
+            }
+            let next = resolve_location(current.as_str(), loc.as_str());
+            current = next;
+            hops = hops + 1;
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
+/// One full request/response exchange over a fresh connection.
+/// Split a URL into host/port/target with scheme + host validation (shared
+/// by fetch_once and open_stream).
+struct Prepared {
+    host: String,
+    port: u16,
+    target: String,
+}
+
+fn prepare(url: &str) -> Result<Prepared, ClientError> {
+    let parsed = match Url::parse(url) {
+        Ok(p) => p,
+        Err(e) => return Err(ClientError::new(e)),
+    };
+    if parsed.scheme.as_str() != "http" {
+        return Err(ClientError::new(
+            "httpclient: only http:// upstreams are supported (TLS is not implemented)".to_string(),
+        ));
+    }
+    if parsed.host.as_str().is_empty() {
+        return Err(ClientError::new("httpclient: missing host in url".to_string()));
+    }
+    let mut port: u16 = 80;
+    if !parsed.port.as_str().is_empty() {
+        let mut digits = parsed.port.as_str();
+        if digits.starts_with(":") {
+            digits = &digits[1..];
+        }
+        match digits.parse::<u16>() {
+            Ok(p) => {
+                port = p;
+            }
+            Err(_) => {
+                let mut detail = String::new();
+                detail.push_str("httpclient: bad port: ");
+                detail.push_str(digits);
+                return Err(ClientError::new(detail));
+            }
+        }
+    }
+    let mut target = String::new();
+    if parsed.path.as_str().is_empty() {
+        target.push_str("/");
+    } else {
+        target.push_str(parsed.path.as_str());
+    }
+    match &parsed.query {
+        Some(q) => {
+            target.push_str("?");
+            target.push_str(q.as_str());
+        }
+        None => {}
+    }
+    Ok(Prepared {
+        host: parsed.host.as_str().to_string(),
+        port: port,
+        target: target,
+    })
+}
+
+/// How long one IPv6 address may take to connect before the next address is
+/// tried, so a broken IPv6 route delays a request instead of hanging it.
+const IPV6_CONNECT_TIMEOUT_SECS: u64 = 3;
+
+/// Resolve `host` and connect, IPv6 addresses first.
+fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let mut found: Vec<SocketAddr> = Vec::new();
+    for address in (host, port).to_socket_addrs()? {
+        found.push(address);
+    }
+    if found.is_empty() {
+        // Let the standard library report its own "could not resolve" error.
+        return TcpStream::connect((host, port));
+    }
+    connect_in_order(&ipv6_first(&found))
+}
+
+/// The same addresses with every IPv6 one ahead of every IPv4 one. The
+/// resolver's order is kept within each family.
+fn ipv6_first(found: &Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let mut i = 0usize;
+    while i < found.len() {
+        if found[i].is_ipv6() {
+            out.push(found[i]);
+        }
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < found.len() {
+        if !found[j].is_ipv6() {
+            out.push(found[j]);
+        }
+        j = j + 1;
+    }
+    out
+}
+
+/// Connect to the first address that accepts. If none does, the last
+/// error is returned. `addresses` must not be empty.
+fn connect_in_order(addresses: &Vec<SocketAddr>) -> std::io::Result<TcpStream> {
+    let last = addresses.len() - 1;
+    let mut i = 0usize;
+    while i < last {
+        match connect_one(addresses[i]) {
+            Ok(stream) => return Ok(stream),
+            Err(_) => {}
+        }
+        i = i + 1;
+    }
+    connect_one(addresses[last])
+}
+
+fn connect_one(address: SocketAddr) -> std::io::Result<TcpStream> {
+    if address.is_ipv6() {
+        return TcpStream::connect_timeout(&address, Duration::from_secs(IPV6_CONNECT_TIMEOUT_SECS));
+    }
+    TcpStream::connect(address)
+}
+
+fn fetch_once(
+    url: &str,
+    timeout_secs: u64,
+    extra: &Vec<Header>,
+) -> Result<Response, ClientError> {
+    let prepared = match prepare(url) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+
+    let mut stream = match dial(prepared.host.as_str(), prepared.port) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut detail = String::new();
+            detail.push_str("httpclient: connect failed: ");
+            detail.push_str(format!("{}", e).as_str());
+            return Err(ClientError::new(detail));
+        }
+    };
+
+    match stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+    match stream.set_write_timeout(Some(Duration::from_secs(timeout_secs))) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+
+    let req = build_request(&prepared, extra);
+
+    match stream.write_all(req.as_bytes()) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+
+    let mut raw: Vec<u8> = Vec::new();
+    match stream.read_to_end(&mut raw) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+
+    parse_response(raw)
+}
+
+/// Split raw bytes at the first blank line, parse the status line and
+/// headers, then frame the body (chunked / content-length / read-to-EOF).
+fn parse_response(raw: Vec<u8>) -> Result<Response, ClientError> {
+    let mut sep: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 3 < raw.len() {
+        if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
+            sep = Some(i);
+            break;
+        }
+        i = i + 1;
+    }
+    let sep = match sep {
+        Some(s) => s,
+        None => {
+            return Err(ClientError::new(
+                "malformed response: no header terminator".to_string(),
+            ))
+        }
+    };
+
+    let mut head_bytes: Vec<u8> = Vec::new();
+    let mut k = 0usize;
+    while k < sep {
+        head_bytes.push(raw[k]);
+        k = k + 1;
+    }
+    let head = match String::from_utf8(head_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(ClientError::new(
+                "malformed response: headers are not valid UTF-8".to_string(),
+            ))
+        }
+    };
+
+    let mut lines: Vec<&str> = Vec::new();
+    for line in head.split("\r\n") {
+        lines.push(line);
+    }
+    if lines.len() == 0 {
+        return Err(ClientError::new("malformed response: empty head".to_string()));
+    }
+
+    let status_line = lines[0];
+    let mut proto = "";
+    let mut rest = "";
+    match status_line.split_once(' ') {
+        Some((p, r)) => {
+            proto = p;
+            rest = r;
+        }
+        None => {
+            return Err(ClientError::new(
+                "malformed response: status line has no space".to_string(),
+            ))
+        }
+    }
+    if !proto.starts_with("HTTP/") {
+        let mut detail = String::new();
+        detail.push_str("malformed response: bad protocol: ");
+        detail.push_str(proto);
+        return Err(ClientError::new(detail));
+    }
+
+    let mut status: u16 = 0;
+    let mut reason = String::new();
+    match rest.split_once(' ') {
+        Some((code_text, reason_text)) => {
+            match code_text.parse::<u16>() {
+                Ok(p) => {
+                    status = p;
+                }
+                Err(_) => {
+                    let mut detail = String::new();
+                    detail.push_str("malformed response: bad status code: ");
+                    detail.push_str(code_text);
+                    return Err(ClientError::new(detail));
+                }
+            }
+            reason.push_str(reason_text);
+        }
+        None => {
+            match rest.parse::<u16>() {
+                Ok(p) => {
+                    status = p;
+                }
+                Err(_) => {
+                    let mut detail = String::new();
+                    detail.push_str("malformed response: bad status code: ");
+                    detail.push_str(rest);
+                    return Err(ClientError::new(detail));
+                }
+            }
+        }
+    }
+
+    let mut headers: Vec<Header> = Vec::new();
+    let mut li = 1usize;
+    while li < lines.len() {
+        let line = lines[li];
+        match line.split_once(':') {
+            Some((name, value)) => {
+                let mut h = Header {
+                    name: name.trim().to_string(),
+                    value: value.trim().to_string(),
+                };
+                headers.push(h);
+            }
+            None => {
+                return Err(ClientError::new(
+                    "malformed response: header line without colon".to_string(),
+                ))
+            }
+        }
+        li = li + 1;
+    }
+
+    let body_start = sep + 4;
+    let mut chunked = false;
+    let mut content_length: Option<u64> = None;
+    let mut hi = 0usize;
+    while hi < headers.len() {
+        if headers[hi].name.as_str().eq_ignore_ascii_case("transfer-encoding") {
+            if headers[hi].value.as_str().contains("chunked") {
+                chunked = true;
+            }
+        }
+        if headers[hi].name.as_str().eq_ignore_ascii_case("content-length") {
+            match headers[hi].value.as_str().trim().parse::<u64>() {
+                Ok(n) => {
+                    content_length = Some(n);
+                }
+                Err(_) => {
+                    return Err(ClientError::new(
+                        "malformed response: bad Content-Length".to_string(),
+                    ))
+                }
+            }
+        }
+        hi = hi + 1;
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    if chunked {
+        body = match decode_chunked(&raw[body_start..]) {
+            Ok(b) => b,
+            Err(e) => return Err(ClientError::new(e)),
+        };
+    } else {
+        match content_length {
+            Some(n) => {
+                let want = n as usize;
+                let mut bi = body_start;
+                let mut count = 0usize;
+                while bi < raw.len() && count < want {
+                    body.push(raw[bi]);
+                    bi = bi + 1;
+                    count = count + 1;
+                }
+            }
+            None => {
+                let mut bi = body_start;
+                while bi < raw.len() {
+                    body.push(raw[bi]);
+                    bi = bi + 1;
+                }
+            }
+        }
+    }
+
+    Ok(Response {
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+    })
+}
+
+/// Decode a chunked transfer body: `<hex-size>[;ext]\r\n<data>\r\n` repeated,
+/// ending at a zero-size chunk. Trailer headers after it are ignored.
+fn decode_chunked(rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let mut line_end = pos;
+        let mut found = false;
+        while line_end + 1 < rest.len() {
+            if rest[line_end] == b'\r' && rest[line_end + 1] == b'\n' {
+                found = true;
+                break;
+            }
+            line_end = line_end + 1;
+        }
+        if !found {
+            return Err("chunked: unterminated chunk size".to_string());
+        }
+
+        let mut size_end = line_end;
+        let mut j = pos;
+        while j < line_end {
+            if rest[j] == b';' {
+                size_end = j;
+                break;
+            }
+            j = j + 1;
+        }
+
+        let mut size = 0u64;
+        let mut k = pos;
+        while k < size_end {
+            let digit = match hex_digit(rest[k]) {
+                Some(d) => d,
+                None => return Err("chunked: bad chunk size".to_string()),
+            };
+            size = size * 16 + digit as u64;
+            k = k + 1;
+        }
+
+        pos = line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size as usize > rest.len() {
+            return Err("chunked: body truncated".to_string());
+        }
+        let mut m = 0usize;
+        while m < size as usize {
+            out.push(rest[pos + m]);
+            m = m + 1;
+        }
+        pos = pos + size as usize;
+        if pos + 1 < rest.len() && rest[pos] == b'\r' && rest[pos + 1] == b'\n' {
+            pos = pos + 2;
+        }
+    }
+    Ok(out)
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        return Some(b - b'0');
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some(b - b'a' + 10);
+    }
+    if b >= b'A' && b <= b'F' {
+        return Some(b - b'A' + 10);
+    }
+    None
+}
+
+/// Resolve a Location header against the request URL: absolute values pass
+/// through, `/...` values keep the base scheme/host/port, and bare names
+/// replace the base path's last segment.
+fn resolve_location(base: &str, location: &str) -> String {
+    match Url::parse(location) {
+        Ok(u) => {
+            if !u.host.as_str().is_empty() {
+                return location.to_string();
+            }
+        }
+        Err(_) => {}
+    }
+
+    let b = match Url::parse(base) {
+        Ok(u) => u,
+        Err(_) => return location.to_string(),
+    };
+
+    let mut out = String::new();
+    out.push_str(b.scheme.as_str());
+    out.push_str("://");
+    out.push_str(b.host.as_str());
+    if !b.port.as_str().is_empty() {
+        out.push_str(b.port.as_str());
+    }
+    if location.starts_with('/') {
+        out.push_str(location);
+        return out;
+    }
+
+    let path = b.path.as_str();
+    let mut last_slash = 0usize;
+    let mut pos = 0usize;
+    loop {
+        let found = path[pos..].find('/');
+        match found {
+            Some(rel) => {
+                last_slash = pos + rel + 1;
+                pos = last_slash;
+            }
+            None => break,
+        }
+    }
+    out.push_str(&path[0..last_slash]);
+    out.push_str(location);
+    out
+}
+
+/// Decimal formatting for u64. Rattle's std fmt has Display for
+/// &str/String/char/bool but not for integers, so this is hand-rolled
+/// (same approach as the rewrite crate).
+fn uint_to_string(value: u64) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    let mut rest = value;
+    while rest > 0 {
+        let d = (rest % 10) as u32;
+        let ch = char::from_u32(d + 48);
+        match ch {
+            Some(c) => {
+                let b = c as u8;
+                digits.push(b);
+            }
+            None => {}
+        }
+        rest = rest / 10;
+    }
+    let mut out = String::new();
+    let mut i = digits.len();
+    while i > 0 {
+        i = i - 1;
+        let c = char::from_u32(digits[i] as u32);
+        match c {
+            Some(ch) => out.push(ch),
+            None => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests: each spins up a loopback mock server on a spawned thread, then
+// exercises the client against it. Thread/loopback patterns follow the
+// monorepo's own tests/library/net/threads.rt and tests/programs/linux/tcp.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+fn resp_bytes(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    out
+}
+
+#[cfg(test)]
+fn one_response(v: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    out.push(v);
+    out
+}
+
+#[cfg(test)]
+fn simple_response(status: u16, reason: &str, content_type: &str, body: &str) -> Vec<u8> {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 ");
+    text.push_str(uint_to_string(status as u64).as_str());
+    text.push_str(" ");
+    text.push_str(reason);
+    text.push_str("\r\nContent-Type: ");
+    text.push_str(content_type);
+    text.push_str("\r\nContent-Length: ");
+    text.push_str(uint_to_string(body.len() as u64).as_str());
+    text.push_str("\r\n\r\n");
+    text.push_str(body);
+    resp_bytes(text.as_str())
+}
+
+#[cfg(test)]
+fn build_url(port: u16, path: &str) -> String {
+    let mut out = String::new();
+    out.push_str("http://127.0.0.1:");
+    out.push_str(uint_to_string(port as u64).as_str());
+    out.push_str(path);
+    out
+}
+
+/// Bind an ephemeral loopback port, spawn a thread that answers `accepts`
+/// connections with `responses` (one per connection, in order), and return
+/// the port. The thread is detached; each test runs in its own process.
+#[cfg(test)]
+fn spawn_server(responses: Vec<Vec<u8>>, accepts: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let other = match listener.try_clone() {
+        Ok(l) => l,
+        Err(_) => panic!("listener try_clone failed"),
+    };
+    thread::spawn(move || {
+        let mut i = 0usize;
+        while i < accepts && i < responses.len() {
+            match other.accept() {
+                Ok((mut stream, _peer)) => {
+                    match stream.read(&mut [0; 8192]) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    match stream.write_all(&responses[i][..]) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    match stream.shutdown(Shutdown::Both) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => break,
+            }
+            i = i + 1;
+        }
+    });
+    port
+}
+
+#[test]
+fn simple_get_with_content_length() {
+    let port = spawn_server(one_response(simple_response(200, "OK", "text/plain", "hello")), 1);
+    let url = build_url(port, "/playlist.m3u");
+    let resp = match get(url.as_str(), 5) {
+        Ok(r) => r,
+        Err(e) => panic!("get failed: {}", e.message()),
+    };
+    let status = resp.status;
+    let reason = resp.reason.to_string();
+    let ct = match resp.header("content-TYPE") {
+        Some(v) => v.to_string(),
+        None => panic!("missing content-type header"),
+    };
+    let unexpected = resp.header("x-missing").is_some();
+    let body_text = match String::from_utf8(resp.body) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if status != 200 {
+        panic!(
+            "status mismatch: {}",
+            uint_to_string(status as u64).as_str()
+        );
+    }
+    if reason.as_str() != "OK" {
+        panic!("reason mismatch: {}", reason.as_str());
+    }
+    if body_text.as_str() != "hello" {
+        panic!("body mismatch: {}", body_text.as_str());
+    }
+    if ct.as_str() != "text/plain" {
+        panic!("content-type mismatch: {}", ct.as_str());
+    }
+    if unexpected {
+        panic!("unexpected header found");
+    }
+}
+
+#[test]
+fn chunked_body_is_decoded() {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 200 OK\r\n");
+    text.push_str("Transfer-Encoding: chunked\r\n");
+    text.push_str("\r\n");
+    text.push_str("5\r\nhello\r\n");
+    text.push_str("6\r\n world\r\n");
+    text.push_str("0\r\n\r\n");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/stream.ts");
+    let resp = match get(url.as_str(), 5) {
+        Ok(r) => r,
+        Err(e) => panic!("get failed: {}", e.message()),
+    };
+    let body_text = match String::from_utf8(resp.body) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if body_text.as_str() != "hello world" {
+        panic!("body mismatch: {}", body_text.as_str());
+    }
+}
+
+#[test]
+fn body_without_length_or_chunking_reads_to_eof() {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 200 OK\r\n");
+    text.push_str("Connection: close\r\n");
+    text.push_str("\r\n");
+    text.push_str("abc");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/x");
+    let resp = match get(url.as_str(), 5) {
+        Ok(r) => r,
+        Err(e) => panic!("get failed: {}", e.message()),
+    };
+    let body_text = match String::from_utf8(resp.body) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if body_text.as_str() != "abc" {
+        panic!("body mismatch: {}", body_text.as_str());
+    }
+}
+
+#[test]
+fn redirect_is_followed_to_relative_location() {
+    let mut redirect = String::new();
+    redirect.push_str("HTTP/1.1 302 Found\r\n");
+    redirect.push_str("Location: /second\r\n");
+    redirect.push_str("Content-Length: 0\r\n");
+    redirect.push_str("\r\n");
+    let first = resp_bytes(redirect.as_str());
+    let second = simple_response(200, "OK", "text/plain", "final");
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(first);
+    responses.push(second);
+    let port = spawn_server(responses, 2);
+    let url = build_url(port, "/dir/page");
+    let resp = match get(url.as_str(), 5) {
+        Ok(r) => r,
+        Err(e) => panic!("get failed: {}", e.message()),
+    };
+    if resp.status != 200 {
+        panic!(
+            "expected 200 after redirect, got {}",
+            uint_to_string(resp.status as u64).as_str()
+        );
+    }
+    let body_text = match String::from_utf8(resp.body) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if body_text.as_str() != "final" {
+        panic!("body mismatch: {}", body_text.as_str());
+    }
+}
+
+#[test]
+fn too_many_redirects_is_an_error() {
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    let mut r = 0usize;
+    while r < 3 {
+        let mut redirect = String::new();
+        redirect.push_str("HTTP/1.1 302 Found\r\n");
+        redirect.push_str("Location: /loop\r\n");
+        redirect.push_str("Content-Length: 0\r\n");
+        redirect.push_str("\r\n");
+        responses.push(resp_bytes(redirect.as_str()));
+        r = r + 1;
+    }
+    let port = spawn_server(responses, 3);
+    let url = build_url(port, "/loop");
+    let extra: Vec<Header> = Vec::new();
+    match get_with_redirects(url.as_str(), 5, 2, &extra) {
+        Ok(_) => panic!("expected too-many-redirects error"),
+        Err(e) => {
+            if !e.message().contains("too many redirects") {
+                panic!("unexpected error detail: {}", e.message());
+            }
+        }
+    }
+}
+
+#[test]
+fn connection_refused_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let url = build_url(port, "/x");
+    match get(url.as_str(), 2) {
+        Ok(_) => panic!("expected connection refused error"),
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn https_is_rejected() {
+    match get("https://example.com/x", 2) {
+        Ok(_) => panic!("expected https rejection"),
+        Err(e) => {
+            if !e.message().contains("TLS") {
+                panic!("unexpected error detail: {}", e.message());
+            }
+        }
+    }
+}
+
+#[test]
+fn status_and_reason_are_parsed() {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 404 Not Found\r\n");
+    text.push_str("Content-Length: 0\r\n");
+    text.push_str("\r\n");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/missing");
+    let resp = match get(url.as_str(), 5) {
+        Ok(r) => r,
+        Err(e) => panic!("get failed: {}", e.message()),
+    };
+    if resp.status != 404 {
+        panic!(
+            "status mismatch: {}",
+            uint_to_string(resp.status as u64).as_str()
+        );
+    }
+    if resp.reason.as_str() != "Not Found" {
+        panic!("reason mismatch: {}", resp.reason.as_str());
+    }
+    if resp.body.len() != 0 {
+        panic!("expected empty body");
+    }
+}
+
+#[test]
+fn resolve_location_handles_all_three_forms() {
+    let a = resolve_location("http://h/dir/page", "other.txt");
+    if a.as_str() != "http://h/dir/other.txt" {
+        panic!("relative mismatch: {}", a.as_str());
+    }
+    let b = resolve_location("http://h:8080/dir/page", "/abs");
+    if b.as_str() != "http://h:8080/abs" {
+        panic!("root-relative mismatch: {}", b.as_str());
+    }
+    let c = resolve_location("http://h/dir/", "f.txt");
+    if c.as_str() != "http://h/dir/f.txt" {
+        panic!("trailing-slash mismatch: {}", c.as_str());
+    }
+    let d = resolve_location("http://h/dir/page", "http://other/y");
+    if d.as_str() != "http://other/y" {
+        panic!("absolute mismatch: {}", d.as_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming + custom headers (added for the app crate: VOD passthrough pipes
+// upstream bytes straight to the client, and the Xtream client sends a
+// browser-like User-Agent on player_api.php calls).
+// ---------------------------------------------------------------------------
+
+/// Build the GET request head. Caller-supplied `extra` headers go first
+/// (the app passes User-Agent for Xtream API calls); the defaults fill in
+/// the rest. Duplicates of Accept/Connection in `extra` would be sent
+/// as-is — callers should pass User-Agent only.
+fn build_request(prepared: &Prepared, extra: &Vec<Header>) -> String {
+    let mut req = String::new();
+    req.push_str("GET ");
+    req.push_str(prepared.target.as_str());
+    req.push_str(" HTTP/1.1\r\n");
+    req.push_str("Host: ");
+    req.push_str(prepared.host.as_str());
+    if prepared.port != 80 {
+        req.push_str(":");
+        req.push_str(uint_to_string(prepared.port as u64).as_str());
+    }
+    req.push_str("\r\n");
+    let mut has_ua = false;
+    let mut ei = 0usize;
+    while ei < extra.len() {
+        if extra[ei].name.as_str().eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        req.push_str(extra[ei].name.as_str());
+        req.push_str(": ");
+        req.push_str(extra[ei].value.as_str());
+        req.push_str("\r\n");
+        ei = ei + 1;
+    }
+    if !has_ua {
+        req.push_str("User-Agent: iptv-proxy-rattle\r\n");
+    }
+    req.push_str("Accept: */*\r\n");
+    req.push_str("Connection: close\r\n");
+    req.push_str("\r\n");
+    req
+}
+
+/// Parse a response head (status line + headers) into its parts. Mirrors
+/// the framing inside `parse_response`; kept separate so `open_stream` can
+/// parse a head without buffering the body.
+fn parse_status_head(head: &str) -> Result<(u16, String, Vec<Header>), ClientError> {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in head.split("\r\n") {
+        lines.push(line);
+    }
+    if lines.len() == 0 {
+        return Err(ClientError::new("malformed response: empty head".to_string()));
+    }
+    let status_line = lines[0];
+    let mut proto = "";
+    let mut rest = "";
+    match status_line.split_once(' ') {
+        Some((p, r)) => {
+            proto = p;
+            rest = r;
+        }
+        None => {
+            return Err(ClientError::new(
+                "malformed response: status line has no space".to_string(),
+            ));
+        }
+    }
+    if !proto.starts_with("HTTP/") {
+        let mut detail = String::new();
+        detail.push_str("malformed response: bad protocol: ");
+        detail.push_str(proto);
+        return Err(ClientError::new(detail));
+    }
+    let mut status: u16 = 0;
+    let mut reason = String::new();
+    match rest.split_once(' ') {
+        Some((code_text, reason_text)) => {
+            match code_text.parse::<u16>() {
+                Ok(p) => {
+                    status = p;
+                }
+                Err(_) => {
+                    let mut detail = String::new();
+                    detail.push_str("malformed response: bad status code: ");
+                    detail.push_str(code_text);
+                    return Err(ClientError::new(detail));
+                }
+            }
+            reason.push_str(reason_text);
+        }
+        None => {
+            match rest.parse::<u16>() {
+                Ok(p) => {
+                    status = p;
+                }
+                Err(_) => {
+                    let mut detail = String::new();
+                    detail.push_str("malformed response: bad status code: ");
+                    detail.push_str(rest);
+                    return Err(ClientError::new(detail));
+                }
+            }
+        }
+    }
+    let mut headers: Vec<Header> = Vec::new();
+    let mut li = 1usize;
+    while li < lines.len() {
+        let line = lines[li];
+        match line.split_once(':') {
+            Some((name, value)) => {
+                let mut h = Header {
+                    name: name.trim().to_string(),
+                    value: value.trim().to_string(),
+                };
+                headers.push(h);
+            }
+            None => {
+                return Err(ClientError::new(
+                    "malformed response: header line without colon".to_string(),
+                ));
+            }
+        }
+        li = li + 1;
+    }
+    Ok((status, reason, headers))
+}
+
+/// An open streaming response: head parsed, body still on the wire. Use
+/// `pipe_to` to copy the (de-chunked) body into any `io::Write` sink.
+pub struct OpenStream {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<Header>,
+    /// True when Transfer-Encoding: chunked was advertised.
+    pub chunked: bool,
+    /// Body bytes already read past the head terminator.
+    pub leftover: Vec<u8>,
+    pub stream: TcpStream,
+}
+
+impl OpenStream {
+    /// Case-insensitive header lookup; first match wins.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut i = 0usize;
+        while i < self.headers.len() {
+            if self.headers[i].name.as_str().eq_ignore_ascii_case(name) {
+                return Some(self.headers[i].value.as_str());
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Copy the body to `sink` until the upstream ends. Chunked bodies are
+    /// de-chunked on the fly; plain bodies are copied until EOF.
+    pub fn pipe_to<W>(&mut self, sink: &mut W) -> Result<(), ClientError>
+    where
+        W: Write,
+    {
+        if !self.chunked {
+            let mut pending: Vec<u8> = Vec::new();
+            let mut li = 0usize;
+            while li < self.leftover.len() {
+                pending.push(self.leftover[li]);
+                li = li + 1;
+            }
+            self.leftover.truncate(0);
+            if pending.len() > 0 {
+                match sink.write_all(&pending[..]) {
+                    Ok(_) => {}
+                    Err(e) => return Err(ClientError::new(format!("{}", e))),
+                }
+            }
+            let mut tmp = [0u8; 16384];
+            loop {
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => {
+                        match sink.write_all(&tmp[..n]) {
+                            Ok(_) => {}
+                            Err(e) => return Err(ClientError::new(format!("{}", e))),
+                        }
+                    }
+                    Err(e) => return Err(ClientError::new(format!("{}", e))),
+                }
+            }
+        }
+        // chunked: incremental size-line / data state machine
+        let mut buf: Vec<u8> = Vec::new();
+        let mut li = 0usize;
+        while li < self.leftover.len() {
+            buf.push(self.leftover[li]);
+            li = li + 1;
+        }
+        self.leftover.truncate(0);
+        loop {
+            // find the CRLF that ends the chunk-size line
+            let mut pos = 0usize;
+            let mut found = false;
+            while pos + 1 < buf.len() {
+                if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+                    found = true;
+                    break;
+                }
+                pos = pos + 1;
+            }
+            if !found {
+                match read_more(&mut self.stream, &mut buf) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        return Err(ClientError::new(
+                            "chunked: unterminated chunk size".to_string(),
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // size text = buf[..pos]; strip any ;extension
+            let mut size_end = pos;
+            let mut j = 0usize;
+            while j < pos {
+                if buf[j] == b';' {
+                    size_end = j;
+                    break;
+                }
+                j = j + 1;
+            }
+            let mut size = 0u64;
+            let mut k = 0usize;
+            while k < size_end {
+                match hex_digit(buf[k]) {
+                    Some(d) => {
+                        size = size * 16 + d as u64;
+                    }
+                    None => {
+                        return Err(ClientError::new("chunked: bad chunk size".to_string()));
+                    }
+                }
+                k = k + 1;
+            }
+            // consume the size line (pos + 2 bytes: text + CRLF)
+            remove_front(&mut buf, pos + 2);
+            if size == 0 {
+                return Ok(()); // trailers ignored
+            }
+            let want = size as usize;
+            while buf.len() < want {
+                match read_more(&mut self.stream, &mut buf) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(ClientError::new(
+                            "chunked: truncated chunk data".to_string(),
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match sink.write_all(&buf[..want]) {
+                Ok(_) => {}
+                Err(e) => return Err(ClientError::new(format!("{}", e))),
+            }
+            // chunk data is followed by CRLF — consume both
+            if buf.len() >= want + 2 {
+                remove_front(&mut buf, want + 2);
+            } else {
+                remove_front(&mut buf, want);
+                let mut guard = 0usize;
+                while buf.len() < 2 && guard < 2 {
+                    match read_more(&mut self.stream, &mut buf) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => return Err(e),
+                    }
+                    guard = guard + 1;
+                }
+                let leftover = buf.len();
+                remove_front(&mut buf, leftover);
+            }
+        }
+    }
+}
+
+/// Open a streaming GET: connect, send the request, read the response
+/// head, and hand back the still-open stream (plus any body bytes already
+/// read past the head terminator).
+pub fn open_stream(
+    url: &str,
+    timeout_secs: u64,
+    extra: &Vec<Header>,
+) -> Result<OpenStream, ClientError> {
+    let prepared = match prepare(url) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let mut stream = match dial(prepared.host.as_str(), prepared.port) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut detail = String::new();
+            detail.push_str("httpclient: connect failed: ");
+            detail.push_str(format!("{}", e).as_str());
+            return Err(ClientError::new(detail));
+        }
+    };
+    match stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+    match stream.set_write_timeout(Some(Duration::from_secs(timeout_secs))) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+    let req = build_request(&prepared, extra);
+    match stream.write_all(req.as_bytes()) {
+        Ok(_) => {}
+        Err(e) => return Err(ClientError::new(format!("{}", e))),
+    }
+
+    // read until the head terminator (\r\n\r\n)
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut sep: usize = 0;
+    let mut have_sep = false;
+    while !have_sep {
+        let mut i = 0usize;
+        while i + 3 < buf.len() {
+            if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n'
+            {
+                sep = i;
+                have_sep = true;
+                break;
+            }
+            i = i + 1;
+        }
+        if have_sep {
+            break;
+        }
+        if buf.len() > 65536 {
+            return Err(ClientError::new("response head too large".to_string()));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return Err(ClientError::new(
+                    "connection closed before response head".to_string(),
+                ))
+            }
+            Ok(n) => {
+                let mut k = 0usize;
+                while k < n {
+                    buf.push(tmp[k]);
+                    k = k + 1;
+                }
+            }
+            Err(e) => return Err(ClientError::new(format!("{}", e))),
+        }
+    }
+
+    let mut head_bytes: Vec<u8> = Vec::new();
+    let mut k = 0usize;
+    while k < sep {
+        head_bytes.push(buf[k]);
+        k = k + 1;
+    }
+    let head = match String::from_utf8(head_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(ClientError::new(
+                "malformed response: headers are not valid UTF-8".to_string(),
+            ))
+        }
+    };
+    let parsed_head = match parse_status_head(head.as_str()) {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    let mut chunked = false;
+    let mut hi = 0usize;
+    while hi < parsed_head.2.len() {
+        if parsed_head.2[hi].name.as_str().eq_ignore_ascii_case("transfer-encoding") {
+            if parsed_head.2[hi].value.as_str().contains("chunked") {
+                chunked = true;
+            }
+        }
+        hi = hi + 1;
+    }
+    let mut leftover: Vec<u8> = Vec::new();
+    let mut bi = sep + 4;
+    while bi < buf.len() {
+        leftover.push(buf[bi]);
+        bi = bi + 1;
+    }
+    Ok(OpenStream {
+        status: parsed_head.0,
+        reason: parsed_head.1,
+        headers: parsed_head.2,
+        chunked: chunked,
+        leftover: leftover,
+        stream: stream,
+    })
+}
+
+/// Read more bytes into `buf`; Ok(false) at EOF.
+fn read_more(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<bool, ClientError> {
+    let mut tmp = [0u8; 16384];
+    match stream.read(&mut tmp) {
+        Ok(0) => Ok(false),
+        Ok(n) => {
+            let mut i = 0usize;
+            while i < n {
+                buf.push(tmp[i]);
+                i = i + 1;
+            }
+            Ok(true)
+        }
+        Err(e) => Err(ClientError::new(format!("{}", e))),
+    }
+}
+
+/// Drop the first `n` bytes of `buf` (rebuild-in-place; Vec has no drain).
+fn remove_front(buf: &mut Vec<u8>, n: usize) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut i = n;
+    while i < buf.len() {
+        kept.push(buf[i]);
+        i = i + 1;
+    }
+    buf.truncate(0);
+    let mut j = 0usize;
+    while j < kept.len() {
+        buf.push(kept[j]);
+        j = j + 1;
+    }
+}
+
+#[test]
+fn get_with_headers_sends_custom_user_agent() {
+    // The server echoes back the raw request head it received, so the test
+    // can assert on what actually went over the wire.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        match listener.accept() {
+            Ok((mut stream, _peer)) => {
+                let mut buf = [0u8; 8192];
+                let mut got: Vec<u8> = Vec::new();
+                match stream.read(&mut buf) {
+                    Ok(n) => {
+                        let mut i = 0usize;
+                        while i < n {
+                            got.push(buf[i]);
+                            i = i + 1;
+                        }
+                    }
+                    Err(_) => {}
+                }
+                let mut head = String::new();
+                head.push_str("HTTP/1.1 200 OK\r\nContent-Length: ");
+                head.push_str(uint_to_string(got.len() as u64).as_str());
+                head.push_str("\r\n\r\n");
+                let mut out: Vec<u8> = Vec::new();
+                let head_bytes = head.as_bytes();
+                let mut i = 0usize;
+                while i < head_bytes.len() {
+                    out.push(head_bytes[i]);
+                    i = i + 1;
+                }
+                let mut j = 0usize;
+                while j < got.len() {
+                    out.push(got[j]);
+                    j = j + 1;
+                }
+                match stream.write_all(&out[..]) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                match stream.shutdown(Shutdown::Both) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+    });
+    let mut extra: Vec<Header> = Vec::new();
+    extra.push(Header {
+        name: String::from("User-Agent"),
+        value: String::from("UA-CUSTOM/9"),
+    });
+    let url = build_url(port, "/x");
+    let resp = match get_with_headers(url.as_str(), 5, &extra) {
+        Ok(r) => r,
+        Err(e) => panic!("get failed: {}", e.message()),
+    };
+    let body_text = match String::from_utf8(resp.body) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if !body_text.contains("User-Agent: UA-CUSTOM/9") {
+        panic!("custom UA missing: {}", body_text.as_str());
+    }
+    if !body_text.contains("Accept: */*") {
+        panic!("accept missing: {}", body_text.as_str());
+    }
+    if !body_text.contains("GET /x HTTP/1.1") {
+        panic!("request line missing: {}", body_text.as_str());
+    }
+}
+
+#[cfg(test)]
+struct MemSink {
+    data: Vec<u8>,
+}
+
+#[cfg(test)]
+impl Write for MemSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            self.data.push(bytes[i]);
+            i = i + 1;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn open_stream_dechunks_chunked_body() {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    text.push_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/live/x.ts");
+    let extra: Vec<Header> = Vec::new();
+    let mut os = match open_stream(url.as_str(), 5, &extra) {
+        Ok(o) => o,
+        Err(e) => panic!("open failed: {}", e.message()),
+    };
+    if os.status != 200 {
+        panic!(
+            "status mismatch: {}",
+            uint_to_string(os.status as u64).as_str()
+        );
+    }
+    if !os.chunked {
+        panic!("expected chunked");
+    }
+    let mut sink = MemSink { data: Vec::new() };
+    match os.pipe_to(&mut sink) {
+        Ok(_) => {}
+        Err(e) => panic!("pipe failed: {}", e.message()),
+    }
+    let s = match String::from_utf8(sink.data) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if s.as_str() != "hello world" {
+        panic!("body mismatch: {}", s.as_str());
+    }
+}
+
+#[test]
+fn open_stream_non_chunked_pipes_to_eof() {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n\r\n");
+    text.push_str("abcde");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/vod/x.mp4");
+    let extra: Vec<Header> = Vec::new();
+    let mut os = match open_stream(url.as_str(), 5, &extra) {
+        Ok(o) => o,
+        Err(e) => panic!("open failed: {}", e.message()),
+    };
+    if os.chunked {
+        panic!("expected non-chunked");
+    }
+    match os.header("content-type") {
+        Some(v) => {
+            if v != "video/mp2t" {
+                panic!("header mismatch: {}", v);
+            }
+        }
+        None => panic!("missing content-type"),
+    }
+    let mut sink = MemSink { data: Vec::new() };
+    match os.pipe_to(&mut sink) {
+        Ok(_) => {}
+        Err(e) => panic!("pipe failed: {}", e.message()),
+    }
+    let s = match String::from_utf8(sink.data) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if s.as_str() != "abcde" {
+        panic!("body mismatch: {}", s.as_str());
+    }
+}
+
+#[test]
+fn open_stream_exposes_status_and_headers() {
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/old");
+    let extra: Vec<Header> = Vec::new();
+    let os = match open_stream(url.as_str(), 5, &extra) {
+        Ok(o) => o,
+        Err(e) => panic!("open failed: {}", e.message()),
+    };
+    if os.status != 302 {
+        panic!(
+            "status mismatch: {}",
+            uint_to_string(os.status as u64).as_str()
+        );
+    }
+    match os.header("location") {
+        Some(v) => {
+            if v != "/moved" {
+                panic!("location mismatch: {}", v);
+            }
+        }
+        None => panic!("missing location"),
+    }
+}
+
+#[test]
+fn ipv6_addresses_are_tried_first() {
+    let mut found: Vec<SocketAddr> = Vec::new();
+    found.push("192.0.2.1:80".parse::<SocketAddr>().unwrap());
+    found.push("[2001:db8::1]:80".parse::<SocketAddr>().unwrap());
+    found.push("192.0.2.2:80".parse::<SocketAddr>().unwrap());
+    found.push("[2001:db8::2]:80".parse::<SocketAddr>().unwrap());
+    let sorted = ipv6_first(&found);
+    let mut text = String::new();
+    let mut i = 0usize;
+    while i < sorted.len() {
+        text.push_str(format!("{}", sorted[i]).as_str());
+        text.push_str(" ");
+        i = i + 1;
+    }
+    if text.as_str() != "[2001:db8::1]:80 [2001:db8::2]:80 192.0.2.1:80 192.0.2.2:80 " {
+        panic!("unexpected order: {}", text);
+    }
+}
+
+#[test]
+fn refused_ipv6_falls_back_to_ipv4() {
+    // Only 127.0.0.1 listens on this port, so [::1] fails either way: refused
+    // where IPv6 is on, unreachable where it is off.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let v4 = listener.local_addr().unwrap();
+    let mut v6_text = String::from("[::1]:");
+    v6_text.push_str(format!("{}", v4.port()).as_str());
+    let mut found: Vec<SocketAddr> = Vec::new();
+    found.push(v4);
+    found.push(v6_text.parse::<SocketAddr>().unwrap());
+    match connect_in_order(&ipv6_first(&found)) {
+        Ok(stream) => {
+            if stream.peer_addr().unwrap().is_ipv6() {
+                panic!("expected the IPv4 address to be used");
+            }
+        }
+        Err(e) => panic!("no fallback to IPv4: {}", e),
+    }
+}
