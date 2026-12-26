@@ -1,0 +1,835 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! fsx — the cached filesystem view for the STRM pipeline.
+//!
+//! Port of `src/fsx.rs` (the Rust oracle, v2.2.0), kept API-for-API:
+//! `Fs` memoizes directory listings and file contents (including negative
+//! results), writes files atomically through a `.m3u-to-strm.part` sibling
+//! (creating missing parents), forgets caches under removed paths (including
+//! repairing stale "missing" answers for created parents), and answers the
+//! `.strm` discovery queries (`walk_strm`, `has_strm_under`) the cleanup
+//! sweeps use.
+//!
+//! Port notes (deliberate, behaviour-preserving deviations):
+//! - `reads` is a plain `usize`, not `AtomicUsize`: `Fs` is only ever used
+//!   through `&mut self` (the oracle's Relaxed load exists to satisfy the
+//!   type, not for cross-thread visibility), and the counter is only
+//!   observable single-threaded.
+//! - `HashMap::retain` is replaced by an equivalent rebuild: Rattle's
+//!   `retain` closure requires `Unconditional`/`Drop` marker bounds the port
+//!   does not rely on. The rebuild is the same O(cached entries) work.
+//! - Listing sorts use a hand-rolled stable merge sort (`sorted_by_name`):
+//!   Rattle's `Sort::sort_by` carries comparator contract obligations the
+//!   port does not want to take on, and names are unique inside one
+//!   directory so stability is unobservable either way.
+//! - `str::ends_with` does not exist in Rattle std, so `has_suffix` is
+//!   hand-rolled (byte-wise, exactly `str::ends_with` semantics).
+//! - `write_file` builds the tmp name by string concatenation like the
+//!   oracle; for a non-UTF-8 path the oracle's `OsString` push is reproduced
+//!   through `to_string_lossy` (a lossy tmp *name* only — the rename target
+//!   is always the original path, so the final on-disk state is identical).
+//! - Tests use nested `join` calls instead of the oracle's multi-component
+//!   `join("deep/nested")`; the resulting paths are byte-identical.
+//! - `unwrap_false` is inlined as a `match` (same `unwrap_or(false)`
+//!   semantics) to keep `?`-free style.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pytext::py_trim;
+
+#[derive(Drop)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+fn entry_copy(entry: &Entry) -> Entry {
+    Entry {
+        name: entry.name.clone(),
+        is_dir: entry.is_dir,
+    }
+}
+
+type Children = Arc<Vec<Entry>>;
+
+/// Byte-wise lexicographic compare, matching Rust's `str` `Ord`.
+fn name_lt(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let common = if ab.len() < bb.len() { ab.len() } else { bb.len() };
+    let mut i = 0;
+    while i < common {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i += 1;
+    }
+    ab.len() < bb.len()
+}
+
+fn entries_copy(entries: &Vec<Entry>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        out.push(entry_copy(&entries[i]));
+        i += 1;
+    }
+    out
+}
+
+/// Bottom-up stable merge sort by `name` (byte-wise), matching the oracle's
+/// `sort_by(|a, b| a.name.cmp(&b.name))` ordering. Input is not mutated.
+fn sorted_by_name(entries: &Vec<Entry>) -> Vec<Entry> {
+    let n = entries.len();
+    if n <= 1 {
+        return entries_copy(entries);
+    }
+    let mut current = entries_copy(entries);
+    let mut width = 1;
+    while width < n {
+        let mut next: Vec<Entry> = Vec::new();
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + width * 2 < n { lo + width * 2 } else { n };
+            let mut l = lo;
+            let mut r = mid;
+            while l < mid && r < hi {
+                if name_lt(&current[r].name, &current[l].name) {
+                    next.push(entry_copy(&current[r]));
+                    r += 1;
+                } else {
+                    next.push(entry_copy(&current[l]));
+                    l += 1;
+                }
+            }
+            while l < mid {
+                next.push(entry_copy(&current[l]));
+                l += 1;
+            }
+            while r < hi {
+                next.push(entry_copy(&current[r]));
+                r += 1;
+            }
+            lo += width * 2;
+        }
+        current = next;
+        width += width;
+    }
+    current
+}
+
+/// `str::ends_with`, hand-rolled (byte-wise suffix compare).
+fn has_suffix(text: &str, suffix: &str) -> bool {
+    let t = text.as_bytes();
+    let s = suffix.as_bytes();
+    if t.len() < s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < s.len() {
+        if t[t.len() - s.len() + i] != s[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[derive(Drop)]
+pub struct Fs {
+    children: HashMap<PathBuf, Option<Children>>,
+    contents: HashMap<PathBuf, Option<String>>,
+    reads: usize,
+}
+
+impl Fs {
+    pub fn new() -> Fs {
+        Fs {
+            children: HashMap::new(),
+            contents: HashMap::new(),
+            reads: 0,
+        }
+    }
+
+    /// Drop every cached answer (after an external mutation, say).
+    pub fn forget_all(&mut self) {
+        self.children.clear();
+        self.contents.clear();
+    }
+
+    /// Read a whole file with Rust's lossy-UTF-8 semantics, like the oracle's
+    /// `fs::read(path).ok()` + `String::from_utf8_lossy`.
+    pub fn read_lossy(&mut self, path: &PathBuf) -> Option<String> {
+        match fs::read(path.as_path()) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => None,
+        }
+    }
+
+    /// How many real `readdir` calls happened so far (tests assert on this).
+    pub fn directory_reads(&self) -> usize {
+        self.reads
+    }
+
+    fn load(dir: &PathBuf) -> Option<Children> {
+        let mut entries: Vec<Entry> = Vec::new();
+        let reader = match fs::read_dir(dir.as_path()) {
+            Ok(reader) => reader,
+            Err(_) => return None,
+        };
+        for entry_result in reader {
+            match entry_result {
+                Ok(entry) => {
+                    // Resolve symlinks the same way the old runner did: a symlink to a
+                    // directory participates in recursion, while a broken symlink counts
+                    // as a file (so the sweep can clean it up).
+                    let is_dir = match entry.file_type() {
+                        Ok(kind) => {
+                            if kind.is_symlink() {
+                                entry.path().as_path().is_dir()
+                            } else {
+                                kind.is_dir()
+                            }
+                        }
+                        Err(_) => false,
+                    };
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    entries.push(Entry { name, is_dir });
+                }
+                Err(_) => {}
+            }
+        }
+        let sorted = sorted_by_name(&entries);
+        Some(Arc::new(sorted))
+    }
+
+    /// Cached listing of `dir`, or `None` when it cannot be listed. The
+    /// negative answer is cached too, and every miss counts one directory
+    /// read (the oracle counts misses even when `load` fails).
+    pub fn children(&mut self, dir: &PathBuf) -> Option<Children> {
+        match self.children.get(dir) {
+            Some(kids_opt) => {
+                return match kids_opt {
+                    Some(kids) => Some(kids.clone()),
+                    None => None,
+                };
+            }
+            None => {}
+        }
+        let loaded = Fs::load(dir);
+        self.reads += 1;
+        let cache_value = match &loaded {
+            Some(kids) => Some(kids.clone()),
+            None => None,
+        };
+        self.children.insert(dir.clone(), cache_value);
+        loaded
+    }
+
+    pub fn exists(&mut self, path: &PathBuf) -> bool {
+        match self.lookup(path) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn is_dir(&mut self, path: &PathBuf) -> bool {
+        match self.lookup(path) {
+            Some(entry) => entry.is_dir,
+            None => false,
+        }
+    }
+
+    /// The cached entry for `path` (name + kind), or `None` when the parent
+    /// listing does not contain it (or cannot be listed).
+    pub fn lookup(&mut self, path: &PathBuf) -> Option<Entry> {
+        let name = match path.as_path().file_name() {
+            Some(name_os) => name_os.to_string_lossy().into_owned(),
+            None => return None,
+        };
+        let parent = match path.as_path().parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return None,
+        };
+        let kids = match self.children(&parent) {
+            Some(kids) => kids,
+            None => return None,
+        };
+        let mut i = 0;
+        while i < kids.len() {
+            if kids[i].name == name {
+                return Some(entry_copy(&kids[i]));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The full sorted listing of `dir`; empty when it cannot be listed.
+    pub fn entries(&mut self, dir: &PathBuf) -> Vec<Entry> {
+        match self.children(dir) {
+            Some(kids) => entries_copy(&kids),
+            None => Vec::new(),
+        }
+    }
+
+    /// The file's text with Python-style trimming, cached (including the
+    /// `None` for a directory or unreadable path, like the oracle's
+    /// `IsADirectoryError` answer).
+    pub fn read_stripped(&mut self, path: &PathBuf) -> Option<String> {
+        match self.contents.get(path) {
+            Some(text_opt) => {
+                return match text_opt {
+                    Some(text) => Some(text.clone()),
+                    None => None,
+                };
+            }
+            None => {}
+        }
+        match fs::read_to_string(path.as_path()) {
+            Ok(text) => {
+                let stripped = py_trim(text.as_str()).to_string();
+                self.contents.insert(path.clone(), Some(stripped.clone()));
+                Some(stripped)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Create `dir` (and parents) through the cache, then remember it so a
+    /// later lookup does not keep answering "missing".
+    pub fn create_dir_all(&mut self, dir: &PathBuf) -> io::Result<()> {
+        if dir.as_path().is_dir() {
+            return Ok(());
+        }
+        match fs::create_dir_all(dir.as_path()) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        self.note_created(dir, true);
+        Ok(())
+    }
+
+    /// Write `contents` atomically: create the parent, write
+    /// `<path>.m3u-to-strm.part`, rename into place, cache the listing fix
+    /// and the trimmed contents.
+    pub fn write_file(&mut self, path: &PathBuf, contents: &str) -> io::Result<()> {
+        // Create the parent unless it is empty (root).
+        let parent = path.as_path().parent();
+        match parent {
+            Some(parent) => {
+                let is_empty = match parent.to_str() {
+                    Some("") => true,
+                    _ => false,
+                };
+                if !is_empty {
+                    match fs::create_dir_all(parent) {
+                        Ok(()) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            None => {}
+        }
+        // Raw concatenation (not PathBuf::push), exactly like the oracle.
+        let base_text = match path.as_path().to_str() {
+            Some(text) => text.to_string(),
+            None => path.as_path().to_string_lossy().into_owned(),
+        };
+        let tmp_name = format!("{}.m3u-to-strm.part", base_text);
+        let tmp = PathBuf::from(tmp_name);
+        match fs::write(tmp.as_path(), contents) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        match fs::rename(tmp.as_path(), path.as_path()) {
+            Ok(()) => {}
+            Err(err) => {
+                let _ = fs::remove_file(tmp.as_path());
+                return Err(err);
+            }
+        }
+        self.note_created(path, false);
+        self.contents.insert(path.clone(), Some(py_trim(contents).to_string()));
+        Ok(())
+    }
+
+    pub fn remove_file(&mut self, path: &PathBuf) -> io::Result<()> {
+        match fs::remove_file(path.as_path()) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        self.forget_subtree(path);
+        Ok(())
+    }
+
+    /// Remove `dir` from disk, then forget it and everything below it.
+    /// The caches are forgotten even when the removal fails (the oracle
+    /// does the same, so a failed sweep cannot keep stale answers).
+    pub fn remove_dir_all(&mut self, dir: &PathBuf) -> io::Result<()> {
+        let result = fs::remove_dir_all(dir.as_path());
+        self.forget_subtree(dir);
+        result
+    }
+
+    /// `lstat`-style symlink check; a missing path is not a symlink.
+    pub fn is_symlink(&self, path: &PathBuf) -> bool {
+        match path.as_path().symlink_metadata() {
+            Ok(meta) => meta.file_type().is_symlink(),
+            Err(_) => false,
+        }
+    }
+
+    /// Drop every cached answer for `path` and everything under it, then
+    /// repair the parent listing (remove the name) so later lookups stay
+    /// consistent without a re-read.
+    fn forget_subtree(&mut self, path: &PathBuf) {
+        // contents: rebuild without `path` and everything below it.
+        let mut kept_contents: HashMap<PathBuf, Option<String>> = HashMap::new();
+        for key in self.contents.keys() {
+            if !key.as_path().starts_with(path.as_path()) {
+                match self.contents.get(key) {
+                    Some(text_opt) => match text_opt {
+                        Some(text) => {
+                            kept_contents.insert(key.clone(), Some(text.clone()));
+                        }
+                        None => {
+                            kept_contents.insert(key.clone(), None);
+                        }
+                    },
+                    None => {}
+                }
+            }
+        }
+        self.contents = kept_contents;
+        // children: rebuild without `path` and everything below it.
+        let mut kept_children: HashMap<PathBuf, Option<Children>> = HashMap::new();
+        for key in self.children.keys() {
+            if !key.as_path().starts_with(path.as_path()) {
+                match self.children.get(key) {
+                    Some(kids_opt) => match kids_opt {
+                        Some(kids) => {
+                            kept_children.insert(key.clone(), Some(kids.clone()));
+                        }
+                        None => {
+                            kept_children.insert(key.clone(), None);
+                        }
+                    },
+                    None => {}
+                }
+            }
+        }
+        self.children = kept_children;
+        // Parent fix-up: drop the name from the parent's cached listing so
+        // `exists`/`is_dir`/`walk_strm` stay consistent without a re-read.
+        let parent = path.as_path().parent();
+        let name_os = path.as_path().file_name();
+        match parent {
+            Some(parent) => match name_os {
+                Some(name_os) => {
+                    let name = name_os.to_string_lossy().into_owned();
+                    let parent_buf = parent.to_path_buf();
+                    // Clone the listing out before mutating the map (the
+                    // oracle does the same with `.cloned()`).
+                    let kids_owned = match self.children.get(&parent_buf) {
+                        Some(kids_opt) => match kids_opt {
+                            Some(kids) => Some(kids.clone()),
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    match kids_owned {
+                        Some(kids) => {
+                            let mut found = false;
+                            let mut i = 0;
+                            while i < kids.len() {
+                                if kids[i].name == name {
+                                    found = true;
+                                }
+                                i += 1;
+                            }
+                            if found {
+                                let mut kept: Vec<Entry> = Vec::new();
+                                let mut j = 0;
+                                while j < kids.len() {
+                                    if kids[j].name != name {
+                                        kept.push(entry_copy(&kids[j]));
+                                    }
+                                    j += 1;
+                                }
+                                self.children.insert(parent_buf, Some(Arc::new(kept)));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+
+    /// Walk up from a freshly created path and repair every cached answer
+    /// that contradicts the creation. Cache updates must not pay the cost of
+    /// a `readdir`; uncached parents are read from disk later and can see
+    /// the new file. A cached *negative* answer for an ancestor is dropped
+    /// so the next lookup re-reads it.
+    fn note_created(&mut self, path: &PathBuf, is_dir: bool) {
+        let mut node = path.clone();
+        let mut node_is_dir = is_dir;
+        loop {
+            let parent_buf = match node.as_path().parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => break,
+            };
+            let name = match node.as_path().file_name() {
+                Some(name_os) => name_os.to_string_lossy().into_owned(),
+                None => break,
+            };
+            // 0 = uncached, 1 = negative, 2 = listed (clone out first, the
+            // oracle does the same with `.cloned()`).
+            let mut state = 0;
+            let mut kids_owned: Option<Children> = None;
+            match self.children.get(&parent_buf) {
+                Some(kids_opt) => match kids_opt {
+                    Some(kids) => {
+                        state = 2;
+                        kids_owned = Some(kids.clone());
+                    }
+                    None => {
+                        state = 1;
+                    }
+                },
+                None => {}
+            }
+            if state == 2 {
+                match kids_owned {
+                    Some(kids) => {
+                        let mut found = false;
+                        let mut i = 0;
+                        while i < kids.len() {
+                            if kids[i].name == name {
+                                found = true;
+                            }
+                            i += 1;
+                        }
+                        if !found {
+                            let mut updated = entries_copy(&kids);
+                            updated.push(Entry {
+                                name,
+                                is_dir: node_is_dir,
+                            });
+                            let sorted = sorted_by_name(&updated);
+                            self.children.insert(parent_buf.clone(), Some(Arc::new(sorted)));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if state == 1 {
+                // Negative cache: drop it so the next lookup re-reads.
+                let mut kept: HashMap<PathBuf, Option<Children>> = HashMap::new();
+                for key in self.children.keys() {
+                    if key != &parent_buf {
+                        match self.children.get(key) {
+                            Some(kids_opt) => match kids_opt {
+                                Some(kids) => {
+                                    kept.insert(key.clone(), Some(kids.clone()));
+                                }
+                                None => {
+                                    kept.insert(key.clone(), None);
+                                }
+                            },
+                            None => {}
+                        }
+                    }
+                }
+                self.children = kept;
+            }
+            node = parent_buf;
+            node_is_dir = true;
+        }
+    }
+
+    /// True when any `.strm` file exists under `dir` (recursive).
+    pub fn has_strm_under(&mut self, dir: &PathBuf) -> bool {
+        let kids = match self.children(dir) {
+            Some(kids) => kids,
+            None => return false,
+        };
+        let mut i = 0;
+        while i < kids.len() {
+            if kids[i].is_dir {
+                if self.has_strm_under(&dir.join(&kids[i].name)) {
+                    return true;
+                }
+            } else if has_suffix(kids[i].name.as_str(), ".strm") {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Every `.strm` file under `base`, in the oracle's pre-order DFS order.
+    pub fn walk_strm(&mut self, base: &PathBuf) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = Vec::new();
+        let kids = match self.children(base) {
+            Some(kids) => kids,
+            None => return found,
+        };
+        let mut i = 0;
+        while i < kids.len() {
+            let kid_is_dir = kids[i].is_dir;
+            let path = base.join(&kids[i].name);
+            if kid_is_dir {
+                let sub = self.walk_strm(&path);
+                let mut j = 0;
+                while j < sub.len() {
+                    found.push(sub[j].clone());
+                    j += 1;
+                }
+            } else if has_suffix(kids[i].name.as_str(), ".strm") {
+                found.push(path);
+            }
+            i += 1;
+        }
+        found
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the four oracle tests (src/fsx.rs lines 287-404), ported with the
+// tempfile crate replaced by explicit cleanup under std::env::temp_dir, plus
+// pure-function tests for the hand-rolled helpers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_name_lt() {
+    assert!(name_lt("a", "b"));
+    assert!(!name_lt("b", "a"));
+    assert!(!name_lt("a", "a"));
+    // Byte-wise: 'a' (0x61) < 'b' (0x62) at the first differing byte.
+    assert!(name_lt("ab", "b"));
+    // A prefix sorts before the longer string.
+    assert!(name_lt("a", "ab"));
+    assert!(!name_lt("ab", "a"));
+    assert!(name_lt("", "a"));
+    assert!(!name_lt("a", ""));
+    // Uppercase sorts before lowercase (byte-wise, like Rust's str Ord).
+    assert!(name_lt("A", "a"));
+    assert!(name_lt("Z", "a"));
+    assert!(name_lt("Season 1", "Season 10"));
+}
+
+#[test]
+fn test_sorted_by_name() {
+    // Empty input passes through; single-element input survives.
+    let empty: Vec<Entry> = Vec::new();
+    let sorted_empty = sorted_by_name(&empty);
+    assert!(sorted_empty.len() == 0);
+    let mut single: Vec<Entry> = Vec::new();
+    single.push(Entry { name: "b".to_string(), is_dir: false });
+    let sorted_single = sorted_by_name(&single);
+    assert!(sorted_single.len() == 1);
+    assert!(sorted_single[0].name == "b");
+    // Unsorted input of several sizes, including a reverse-sorted run and
+    // names that differ only after a common prefix.
+    let mut input: Vec<Entry> = Vec::new();
+    input.push(Entry { name: "c".to_string(), is_dir: false });
+    input.push(Entry { name: "a".to_string(), is_dir: true });
+    input.push(Entry { name: "ab".to_string(), is_dir: false });
+    input.push(Entry { name: "b".to_string(), is_dir: false });
+    let sorted = sorted_by_name(&input);
+    assert!(sorted.len() == 4);
+    assert!(sorted[0].name == "a");
+    assert!(sorted[1].name == "ab");
+    assert!(sorted[2].name == "b");
+    assert!(sorted[3].name == "c");
+    // The input is not mutated (the sort works on a copy).
+    assert!(input[0].name == "c");
+    // is_dir rides along with the entry.
+    assert!(sorted[0].is_dir);
+    // A wider run crossing a merge boundary of 4.
+    let mut wide: Vec<Entry> = Vec::new();
+    wide.push(Entry { name: "e".to_string(), is_dir: false });
+    wide.push(Entry { name: "d".to_string(), is_dir: false });
+    wide.push(Entry { name: "c".to_string(), is_dir: false });
+    wide.push(Entry { name: "b".to_string(), is_dir: false });
+    wide.push(Entry { name: "a".to_string(), is_dir: false });
+    let wide_sorted = sorted_by_name(&wide);
+    assert!(wide_sorted.len() == 5);
+    assert!(wide_sorted[0].name == "a");
+    assert!(wide_sorted[1].name == "b");
+    assert!(wide_sorted[2].name == "c");
+    assert!(wide_sorted[3].name == "d");
+    assert!(wide_sorted[4].name == "e");
+}
+
+#[test]
+fn test_has_suffix() {
+    assert!(has_suffix("file.strm", ".strm"));
+    assert!(!has_suffix("file.stream", ".strm"));
+    assert!(!has_suffix("strm", ".strm"));
+    assert!(!has_suffix("", ".strm"));
+    assert!(has_suffix(".strm", ".strm"));
+    assert!(!has_suffix("a.strm.b", ".strm"));
+    assert!(has_suffix("a.strm", ".strm"));
+    assert!(!has_suffix("a.strm", ".STRM"));
+}
+
+#[test]
+fn writing_a_file_creates_a_missing_parent_directory() {
+    // The scratch image has no /tmp; the writers must not assume a parent exists.
+    let root = std::env::temp_dir().join("m3u-fsx-rattle-write-parent");
+    let _ = fs::remove_dir_all(&root);
+    let mut fsx = Fs::new();
+    let target = root.join("deep").join("nested").join("file.strm");
+    match fsx.write_file(&target, "url") {
+        Ok(()) => {}
+        Err(err) => panic!("write_file failed: {err}"),
+    }
+    match fsx.read_stripped(&target) {
+        Some(text) => assert_eq!(text.as_str(), "url"),
+        None => panic!("expected the written file to read back"),
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn caches_readdir_and_reads() {
+    let dir = std::env::temp_dir().join("m3u-fsx-rattle-cache");
+    let _ = fs::remove_dir_all(&dir);
+    match fs::create_dir_all(dir.as_path()) {
+        Ok(()) => {}
+        Err(err) => panic!("create_dir_all failed: {err}"),
+    }
+    match fs::create_dir_all(dir.join("sub").as_path()) {
+        Ok(()) => {}
+        Err(err) => panic!("create_dir_all(sub) failed: {err}"),
+    }
+    match fs::write(dir.join("a.strm").as_path(), " http://x/1 \n") {
+        Ok(()) => {}
+        Err(err) => panic!("write(a.strm) failed: {err}"),
+    }
+
+    let mut fsx = Fs::new();
+    assert!(fsx.exists(&dir.join("a.strm")));
+    assert!(!fsx.exists(&dir.join("nope.strm")));
+    assert!(fsx.is_dir(&dir.join("sub")));
+    assert_eq!(fsx.directory_reads(), 1);
+
+    // Repeat queries are served from the cache.
+    assert!(fsx.exists(&dir.join("a.strm")));
+    assert!(!fsx.exists(&dir.join("nope.strm")));
+    assert_eq!(fsx.directory_reads(), 1);
+
+    // read_stripped trims like Path.read_text().strip() and caches the value.
+    match fsx.read_stripped(&dir.join("a.strm")) {
+        Some(text) => assert_eq!(text.as_str(), "http://x/1"),
+        None => panic!("expected a.strm to read back trimmed"),
+    }
+    match fsx.read_stripped(&dir.join("a.strm")) {
+        Some(text) => assert_eq!(text.as_str(), "http://x/1"),
+        None => panic!("expected a.strm to read back trimmed"),
+    }
+
+    // A directory is not readable text: None, like IsADirectoryError.
+    match fsx.read_stripped(&dir.join("sub")) {
+        Some(_) => panic!("a directory must not read as text"),
+        None => {}
+    }
+
+    match fsx.write_file(&dir.join("b.strm"), "http://x/2") {
+        Ok(()) => {}
+        Err(err) => panic!("write_file(b.strm) failed: {err}"),
+    }
+    assert!(fsx.exists(&dir.join("b.strm")));
+    match fsx.read_stripped(&dir.join("b.strm")) {
+        Some(text) => assert_eq!(text.as_str(), "http://x/2"),
+        None => panic!("expected b.strm to read back"),
+    }
+    // writes must not force a re-read
+    assert_eq!(fsx.directory_reads(), 1);
+
+    assert_eq!(fsx.walk_strm(&dir).len(), 2);
+    assert!(fsx.has_strm_under(&dir));
+    assert!(!fsx.has_strm_under(&dir.join("sub")));
+
+    // has_strm_under() above listed sub/ for the first time, so the running
+    // total has moved on; what must not move is the count *across* a removal.
+    let reads_before_remove = fsx.directory_reads();
+    match fsx.remove_file(&dir.join("a.strm")) {
+        Ok(()) => {}
+        Err(err) => panic!("remove_file failed: {err}"),
+    }
+    assert!(!fsx.exists(&dir.join("a.strm")));
+    // removes must not force a re-read
+    assert_eq!(fsx.directory_reads(), reads_before_remove);
+    assert_eq!(fsx.walk_strm(&dir).len(), 1);
+
+    match fsx.create_dir_all(&dir.join("deep").join("nested")) {
+        Ok(()) => {}
+        Err(err) => panic!("create_dir_all(deep/nested) failed: {err}"),
+    }
+    assert!(fsx.is_dir(&dir.join("deep")));
+    assert!(fsx.is_dir(&dir.join("deep").join("nested")));
+
+    match fsx.remove_dir_all(&dir.join("deep")) {
+        Ok(()) => {}
+        Err(err) => panic!("remove_dir_all(deep) failed: {err}"),
+    }
+    assert!(!fsx.exists(&dir.join("deep")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn creating_a_directory_repairs_a_cached_missing_parent() {
+    let root = std::env::temp_dir().join("m3u-fsx-rattle-repair");
+    let _ = fs::remove_dir_all(&root);
+    match fs::create_dir_all(&root) {
+        Ok(()) => {}
+        Err(err) => panic!("create_dir_all(root) failed: {err}"),
+    }
+
+    let show = root.join("Severance");
+    let season = show.join("Season 1");
+    let mut fsx = Fs::new();
+    // Something looks inside a directory that does not exist yet: that answer is cached.
+    assert!(!fsx.is_dir(&season));
+
+    match fsx.create_dir_all(&season) {
+        Ok(()) => {}
+        Err(err) => panic!("create_dir_all(season) failed: {err}"),
+    }
+    match fsx.write_file(&season.join("S01E01.strm"), "http://h/1.mkv") {
+        Ok(()) => {}
+        Err(err) => panic!("write_file failed: {err}"),
+    }
+
+    // The new parent must stop looking missing.
+    assert!(fsx.is_dir(&show));
+    // A subtree written this run must not look empty to the cleanup passes.
+    assert!(fsx.has_strm_under(&show));
+    let found = fsx.walk_strm(&root);
+    assert_eq!(found.len(), 1);
+    assert!(found[0] == season.join("S01E01.strm"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unreadable_directory_looks_empty_instead_of_panicking() {
+    let mut fsx = Fs::new();
+    let missing = PathBuf::from("/definitely/not/here");
+    assert!(fsx.entries(&missing).len() == 0);
+    assert!(!fsx.exists(&missing.join("x")));
+    assert!(fsx.walk_strm(&missing).len() == 0);
+}

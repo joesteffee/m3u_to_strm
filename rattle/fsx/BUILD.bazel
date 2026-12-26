@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Full port of src/fsx.rs (the Rust oracle, v2.2.0): the cached filesystem
+# view (children/contents caches with negative caching, atomic writes with
+# parent creation, subtree forgetting, .strm discovery) that the runner and
+# the cleanup sweeps consume. IO boundaries are explicit; the cache logic is
+# pure and unit-tested.
+rattle_library(
+    name = "fsx",
+    deps = [
+        "@rattle//library/std",
+        "//pytext",
+    ],
+)
+
+rattle_test(
+    name = "fsx_test",
+    size = "small",
+    crate = ":fsx",
+)
