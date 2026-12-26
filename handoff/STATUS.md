@@ -32,7 +32,7 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Eight production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Nine production crates are green on Tower: **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
 proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
 tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
@@ -40,11 +40,13 @@ tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
 **`naming`** (the six naming functions from `src/naming.rs` + a hand-rolled regex-engine
 subset, 37 tests including 192 generated parity fixture cases), **`config`** (the full
 `src/config.rs` port — env parsing, defaults, validation, plus the `CountryRule` +
-`filtered_by_country` policy the parser needs, 13 tests),
+`filtered_by_country` policy the parser needs, 14 tests incl. the generated 184-case
+`should_filter_channel` parity replay),
 and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests), **`paths`**
 (container→Emby path mapping from `src/paths.rs`, 9 tests incl. the 12 `convert_to_emby_path`
-parity cases), and **`log`** (the full `src/log.rs` port + TZif/POSIX-TZ timestamp machinery,
-19 tests — see "Done" below).
+parity cases), **`log`** (the full `src/log.rs` port + TZif/POSIX-TZ timestamp machinery,
+19 tests), and **`fsx`** (the full `src/fsx.rs` port — cached filesystem view, atomic
+`.part` writes + rename, subtree repair, 7 tests — see "Done" below).
 This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
@@ -192,6 +194,30 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   records), one hand-written reference row was wrong (951955199 = 2000-03-01 23:59:59,
   not 00:00:00 — Python-datetime-verified), and one tag-filter test used a line carrying
   both tags. All fixed; suite 8/8 green, EXIT=0.
+- **`fsx` crate complete and green** (`rattle/fsx/`, e74cb75, 2026-12-26): full port of
+  `src/fsx.rs` v2.2.0 — the cached filesystem view for the STRM pipeline. `Fs` keeps two
+  caches (`children: HashMap<PathBuf, Option<Children>>`, `contents: HashMap<PathBuf,
+  Option<String>>`, negative caching via `None`) + a `reads` counter; `write_file` does an
+  atomic `<path>.m3u-to-strm.part` write with parent creation (`create_dir_all`) then
+  `rename`; `note_created` refreshes existing cache entries only (no seeding) and does
+  `children.remove(parent)`; `forget_subtree` drops a dir's cached subtree; stale-missing
+  repair re-lists when a cached dir vanishes; `walk_strm`/`has_strm_under` walk `.strm`
+  files. 7 tests: the oracle's four (parent-dir creation, readdir+read caching, dir-create
+  repairs a cached missing parent, unreadable dir looks empty not panic) + three
+  pure-helper tests (`name_lt`, `sorted_by_name`, `has_suffix`). Three documented
+  deviations (header): `reads` is plain `usize` not `AtomicUsize`; `HashMap::retain`
+  replaced by an equivalent rebuild; listing sorts use a hand-rolled stable merge sort
+  (`sorted_by_name`) to avoid the `Sort` trait's `sort_by` AnTT comparator contract.
+  Rattle lessons that unblocked the build: (1) the crate attrs
+  `#![targets("x86_64-linux")]` + `#![dialect(Rust)]` are MANDATORY — without them the
+  default dialect demands AnTT loop proofs ("has goals that proofs/ doesn't answer") and
+  enforces IO confinement ("may do any IO ... mark the function `#[unconfined]`"); the
+  Rust dialect auto-discharges obvious index loops and permits IO without `#[unconfined]`,
+  consistent with config/playlist/paths. (2) Rattle structs are LINEAR by default — a value
+  dropped at a return/scope point without `Drop` is a compile error; fixed with
+  `#[derive(Drop)]` on `Entry` + `Fs` (core idiom, `library/core/src/str/parts.rt`). (3)
+  `RefPath` (from `.parent()`/`.file_name()`) has no `as_path` — pass it directly to
+  `AsPath`-taking fns (`fs::create_dir_all(parent)`). 7/7 green; suite 9/9 EXIT=0.
 
 ## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
@@ -214,13 +240,10 @@ Nothing was lost, but `rattle/` had never been committed.
 
 ## Resume note (2026-12-26, latest)
 
-`log` (c94e1a1, 19/19) is done — suite 8/8 uncached (EXIT=0), Tower in sync. Next in
-order: **the reviewer note (2026-12-26 02:40)** — no Rattle test replays the 184
-`should_filter_channel` cases in `tests/fixtures/parity.json`; add that replay against
-`config::filtered_by_country` (the generator `tools/gen_parity.py` already extracts the
-other groups; extend it or hand-embed the 184 cases). Then the rest of item 5's IO crates:
-fsx (atomic write + rename), http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling
-httpclient), emby client, strm, runner, app/main. BRIEF risk #1
+`fsx` (e74cb75, 7/7) is done — suite 9/9 uncached (EXIT=0), Tower in sync; the reviewer
+note (2026-12-26 02:40) is CLOSED (config 184-case parity replay, ec290f7 + b1eb7e9).
+Next in order: the rest of item 5's IO crates — http (hand-rolled HTTP/1.1 over raw TCP,
+adapt sibling httpclient), emby client, strm, runner, app/main. BRIEF risk #1
 (`read_dir`) is RESOLVED — signature read off Tower 2026-12-25: `fs/directory.rt:40`
 `pub fn read_dir<P: AsPath + Drop>(path: P) -> io::Result<ReadDir>`; `ReadDir` is an
 `Iterator<Item = io::Result<DirEntry>>` over a 4096-byte `getdents64` buffer (lazy — fine
@@ -424,9 +447,10 @@ end-to-end tests:
    locally (184/184 parsed, 0 mismatches); Tower: `ok config::parity_should_filter_channel` inside a
    PASSED `//config:config_test`.
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): ~~log~~ DONE (c94e1a1,
-   19/19 — hand-rolled TZif + civil-from-days timestamp machinery, see "Done"), then fsx
-   (atomic write + rename), http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling
-   httpclient), emby client, strm, runner, app/main.
+   19/19 — hand-rolled TZif + civil-from-days timestamp machinery, see "Done"), ~~fsx~~
+   DONE (e74cb75, 7/7 — cached fs view, atomic write + rename, see "Done"), then http
+   (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm,
+   runner, app/main.
 6. **Differential test**: Rust oracle (rust:1-bookworm, `cargo test --locked` → binary) vs
    Rattle on the same fixtures + a large generated playlist; output trees byte-identical;
    record time + memory for both.
@@ -488,9 +512,9 @@ List unproved items here honestly. IO code is not proved.
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
   naming unit tests: 37/37 pass; config: 14/14 (13 unit + the generated 184-case
-  `parity_should_filter_channel` replay); playlist: 13/13; paths: 9/9; log: 19/19
-  (`bazel test //...` → "Executed 8 out of 8 tests: 8 tests pass", rerun uncached after the
-  log crate; see Test commands).
+  `parity_should_filter_channel` replay); playlist: 13/13; paths: 9/9; log: 19/19;
+  fsx: 7/7 (4 ported oracle tests + 3 pure-helper tests; `bazel test //...` → "Executed 9
+  out of 9 tests: 9 tests pass", rerun uncached after the fsx crate; see Test commands).
 - naming/config/playlist: TESTED, not proved as whole functions — scoping decisions recorded
   under "AnTT proofs required" above (the oracle pins the behaviour through the 192 generated
   parity cases plus hand-written engine/coverage/regression and parser tests). NOTE: the
@@ -542,12 +566,12 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'`
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 8 out of 8 tests: 8 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 13, playlist 13, paths 9, log 19).
+  → "Executed 9 out of 9 tests: 9 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  config 14, playlist 13, paths 9, log 19, fsx 7).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
