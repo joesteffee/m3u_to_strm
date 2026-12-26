@@ -3,17 +3,18 @@
 
 //! HTTP support helpers for the m3u-to-strm port.
 //!
-//! This crate is the faithful Rattle port of the pure, transport-independent half of the
-//! oracle's `src/http.rs`: percent-encoding (`query_string`/`encode_into`), HTTP reason
-//! phrases (`reason`), and the streaming UTF-8 validator (`Utf8Stream`) used to prove a
-//! response body is valid UTF-8 without holding the whole playlist in memory.
+//! This crate is the faithful Rattle port of the oracle's `src/http.rs`: the pure,
+//! transport-independent half — percent-encoding (`query_string`/`encode_into`), HTTP
+//! reason phrases (`reason`), and the streaming UTF-8 validator (`Utf8Stream`) used to
+//! prove a response body is valid UTF-8 without holding the whole playlist in memory —
+//! plus the transport half (`get_text`, `fetch_to_file`, `error_text`, `io_text`), which
+//! runs on the vendored `//httpclient` engine.
 //!
-//! The transport-coupled pieces of the oracle (`get_text`, `fetch_to_file`, `io_text`,
-//! `agent`, `error_text`, `status_of`) are deferred to a later milestone: they depend on
-//! the vendored `//httpclient` engine, a mock-server test harness, and a temp-dir helper,
-//! none of which are needed by the pure functions below.
+//! The oracle reaches for ureq (`Agent` with a 10 s connect timeout, Mozilla root store,
+//! pooled keep-alive connections); this port runs on the repo's own engine, which speaks
+//! HTTP/1.1 over `std::net` and sends `Connection: close` on every request.
 //!
-//! Two documented deviations from the oracle:
+//! Documented deviations from the oracle:
 //!
 //! 1. `Utf8Stream` validates with a hand-rolled `utf8_prefix` scanner instead of the
 //!    oracle's `std::str::from_utf8` + `Utf8Error::valid_up_to`/`error_len`. The Rattle
@@ -29,6 +30,57 @@
 //! 2. `encode_into` walks the input with an indexed `while` loop rather than the oracle's
 //!    `for byte in value.as_bytes()` iterator, because slice `IntoIterator` is not
 //!    established for user crates. The produced bytes are identical.
+//!
+//! 3. The oracle's `agent()` builds a ureq `Agent` (10 s connect timeout, read timeout
+//!    per call, pooled connections); the engine is stateless, so there is no agent.
+//!    `fetch_to_file` takes the read timeout as `Option<u64>` seconds where the oracle
+//!    took `Option<Duration>`, and the engine applies one timeout value to both the
+//!    connect and the read side. `status_of` (a ureq-`Error` pattern match) and
+//!    `agent` have no callers outside the oracle's own tests and are not ported.
+//!
+//! 4. The engine speaks plain `http://` only — no TLS. An `https://` upstream that the
+//!    oracle fetches (its ureq carries the Mozilla root store) fails here with the
+//!    engine's "only http:// upstreams are supported" error.
+//!
+//! 5. Redirects: ureq follows up to 5 by default; the engine's `get` follows up to 10
+//!    and errors on a 3xx without a Location header. The port pins ureq's cap
+//!    (`MAX_REDIRECTS = 5`) in both paths: `get_text` passes the cap into the engine's
+//!    `get_with_redirects`, and `fetch_to_file` runs its own loop (`open_following`)
+//!    that also returns a Location-less 3xx as an ordinary response, like ureq.
+//!    Hitting the cap reports the engine's "too many redirects" (ureq: "Too many
+//!    redirects"); the engine's buffered `get` reports a Location-less 3xx as "redirect
+//!    without a Location header" instead of returning it.
+//!
+//! 6. `get_text` runs on the engine's buffered `get_with_redirects`, which does not
+//!    expose the final URL, so its status message names the original request URL where
+//!    the oracle's `error_text` names the final one (ureq's `get_url()`). The two only
+//!    differ when a redirect was followed into a 4xx/5xx.
+//!
+//! 7. Mid-stream read failures inside `OpenStream::pipe_to` surface as the engine's
+//!    `ClientError` text — Rattle's `io::Error` display for OS errors uses the libc
+//!    strerror table ("Connection reset by peer (os error 104)"), where the oracle's
+//!    `io_text` prints the `ErrorKind` phrase ("connection reset (os error 104)"). The
+//!    errno is always present in both. `io_text` itself is ported verbatim and matches
+//!    the oracle exactly for errors it is given.
+//!
+//! 8. The engine sends `Connection: close` and reads responses to EOF; there is no
+//!    keep-alive pooling. On the wire that is one extra close per request — invisible
+//!    to callers except that a server that holds the connection open would still be
+//!    answered.
+//!
+//! 9. `fetch_to_file` writes through `OpenStream::pipe_to` with a `DownloadSink` that
+//!    validates UTF-8 per chunk before the bytes reach the file, so an invalid body
+//!    never lands and the first failure wins — the oracle's `stream_to` order. The
+//!    shaped message is kept on the sink because `pipe_to` reports sink failures
+//!    through `ClientError` (deviation 7), which must not be trusted for wording.
+
+use httpclient::{get_with_redirects, open_stream, resolve_location, Header, OpenStream};
+use std::fs;
+use std::io;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener};
+use std::path::PathBuf;
+use std::thread;
 
 /// Percent-encode parameters the way `requests` does (`application/x-www-form-urlencoded`):
 /// unreserved characters pass through, a space becomes `+`, everything else becomes `%XX`.
@@ -262,6 +314,307 @@ fn seq_ok(bytes: &[u8], start: usize, need: usize) -> usize {
     0
 }
 
+// ---------------------------------------------------------------------------
+// Engine-backed HTTP: the transport half of the oracle's `src/http.rs`, on top
+// of the vendored `//httpclient` engine. Every deviation from ureq is listed in
+// the module doc.
+// ---------------------------------------------------------------------------
+
+/// Connect timeout the oracle's `agent()` used for every request.
+pub const TIMEOUT_SECONDS: u64 = 10;
+
+/// How long a playlist download may sit waiting for the next bytes before it is
+/// given up on: `fetch_to_file` waits up to an hour when the caller passes no
+/// timeout. There is deliberately no overall deadline — real playlists are tens
+/// of megabytes and a slow line must be allowed to finish (the oracle's
+/// comment); the engine applies this one value to both the connect and read side
+/// (deviation 3).
+pub const PLAYLIST_READ_TIMEOUT_SECONDS: u64 = 3600;
+
+/// ureq's default redirect cap (`AgentBuilder` documents "Defaults to `5`").
+/// The engine's `get` follows up to 10; the port pins ureq's own cap.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// Shape the oracle's `error_text` gives a 4xx/5xx response: `"HTTP status code
+/// {code} when fetching {url}"`. The engine never folds status codes into
+/// `ClientError`, so callers classify `Response::status` / `OpenStream::status`
+/// themselves and call this. `url` is the final URL after redirects — the
+/// oracle's `err_url` reads `get_url()`.
+pub fn error_text(code: u16, url: &str) -> String {
+    format!("HTTP status code {} when fetching {}", code, url)
+}
+
+/// Shape an `io::Error` the way the oracle's `io_text` does: OS errors print as
+/// `"{kind} (os error {errno})"`, everything else as the error's own text.
+/// Rattle's `ErrorKind` display phrases are the same lowercase strings Rust
+/// std uses, so the wording matches the oracle for every error it is given
+/// (deviation 7 covers the errors that arrive shaped by the engine).
+pub fn io_text(err: &io::Error) -> String {
+    match err.raw_os_error() {
+        Some(errno) => format!("{} (os error {})", err.kind(), errno),
+        None => format!("{}", err),
+    }
+}
+
+/// GET a document and hand back its body as text (the oracle's `get_text`,
+/// minus the `&ureq::Agent` parameter — the engine is stateless, so the timeout
+/// is passed per call).
+///
+/// Status handling mirrors ureq 2.12's `call()`: 4xx/5xx become `error_text`
+/// failures, other non-200 statuses become `"{status} {reason} for url: {url}"`,
+/// and a 200 body must be valid UTF-8.
+pub fn get_text(url: &str, timeout_secs: u64) -> Result<String, String> {
+    let extra: Vec<Header> = Vec::new();
+    let response = match get_with_redirects(url, timeout_secs, MAX_REDIRECTS, &extra) {
+        Ok(response) => response,
+        Err(err) => return Err(err.message().to_string()),
+    };
+    let status = response.status;
+    if status >= 400 && status <= 599 {
+        return Err(error_text(status, url));
+    }
+    if status != 200 {
+        return Err(format!("{} {} for url: {}", status, reason(status), url));
+    }
+    // The oracle's `into_string` validates the buffered body and reports the
+    // utf-8 failure; the port validates with the same streaming checker
+    // `fetch_to_file` uses, so both report the same wording (the oracle's inner
+    // error text is ureq-internal — deviation 6).
+    let mut utf8 = Utf8Stream::new();
+    match utf8.push(&response.body[..]) {
+        Ok(()) => {}
+        Err(message) => return Err(message),
+    }
+    match utf8.finish() {
+        Ok(()) => {}
+        Err(message) => return Err(message),
+    }
+    match String::from_utf8(response.body) {
+        Ok(text) => Ok(text),
+        Err(_) => Err("response body is not valid UTF-8".to_string()),
+    }
+}
+
+/// Open `url` following redirects — the engine's `get_with_redirects` loop, but
+/// `open_stream` hands back the live stream instead of buffering the body, which
+/// is what `fetch_to_file` needs. Returns the stream and the final URL, so a
+/// status failure can name the URL the oracle's `err_url` would name.
+fn open_following(url: &str, timeout_secs: u64) -> Result<(OpenStream, String), String> {
+    let mut current: String = url.to_string();
+    let mut hops: usize = 0;
+    loop {
+        let extra: Vec<Header> = Vec::new();
+        let opened = match open_stream(current.as_str(), timeout_secs, &extra) {
+            Ok(o) => o,
+            Err(e) => return Err(e.message().to_string()),
+        };
+        let status = opened.status;
+        let is_redirect =
+            status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if is_redirect {
+            let mut loc = String::new();
+            let mut have_loc = false;
+            match opened.header("location") {
+                Some(v) => {
+                    loc.push_str(v);
+                    have_loc = true;
+                }
+                None => {}
+            }
+            if !have_loc {
+                // A 3xx without a Location header is an ordinary response: ureq
+                // stops following there and the caller's status check reports it.
+                // The engine's buffered `get` errors instead; here the response
+                // goes back to the caller (deviation 5).
+                return Ok((opened, current));
+            }
+            if hops >= MAX_REDIRECTS {
+                return Err("too many redirects".to_string());
+            }
+            let next = resolve_location(current.as_str(), loc.as_str());
+            current = next;
+            hops = hops + 1;
+            continue;
+        }
+        return Ok((opened, current));
+    }
+}
+
+/// A `Write` sink that validates UTF-8 per chunk *before* forwarding bytes to
+/// the file, so an invalid body never lands and the first failure wins — the
+/// oracle's `stream_to` order (read → `utf8.push` → `write_all`). The shaped
+/// message is kept in `err` because `pipe_to` reports sink failures through
+/// `ClientError`, whose wording must not be trusted for parity (deviation 7).
+struct DownloadSink {
+    file: fs::File,
+    utf8: Utf8Stream,
+    temp_text: String,
+    err: Option<String>,
+}
+
+impl DownloadSink {
+    /// The tail of the oracle's `stream_to`: the utf-8 tail check, then the
+    /// flush, with the oracle's wording for a failed flush.
+    fn finish(&mut self) -> Result<(), String> {
+        match self.utf8.finish() {
+            Ok(()) => {}
+            Err(message) => return Err(message),
+        }
+        match self.file.flush() {
+            Ok(()) => Ok(()),
+            Err(err) => Err(format!("writing {}: {}", self.temp_text, io_text(&err))),
+        }
+    }
+}
+
+impl Write for DownloadSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.utf8.push(bytes) {
+            Ok(()) => {}
+            Err(message) => {
+                self.err = Some(message);
+                return Err(io::Error::other("utf-8"));
+            }
+        }
+        match self.file.write(bytes) {
+            Ok(count) => Ok(count),
+            Err(err) => {
+                self.err = Some(format!("writing {}: {}", self.temp_text, io_text(&err)));
+                return Err(io::Error::other("write"));
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.file.flush() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.err = Some(format!("writing {}: {}", self.temp_text, io_text(&err)));
+                Err(io::Error::other("flush"))
+            }
+        }
+    }
+}
+
+/// Download `url` into `path`, streaming the body straight to disk (the oracle's
+/// `fetch_to_file`, minus the ureq agent — deviation 3). The read timeout is
+/// `Option<u64>` seconds where the oracle took an `Option<Duration>`; a `None`
+/// falls back to `PLAYLIST_READ_TIMEOUT_SECONDS`.
+///
+/// Two things make this more than a `get_text` plus a write: an IPTV playlist
+/// measured 80 MB, so the body is copied as it arrives and never held in
+/// memory, and it is checked for valid UTF-8 while streaming, which keeps the
+/// "garbage playlist is an error" rule without a buffer. The bytes land in a
+/// temporary name and are renamed at the end, so an interrupted download can
+/// never replace a good cached playlist.
+pub fn fetch_to_file(url: &str, path: &PathBuf, read_timeout: Option<u64>) -> Result<(), String> {
+    let read_secs = match read_timeout {
+        Some(secs) => secs,
+        None => PLAYLIST_READ_TIMEOUT_SECONDS,
+    };
+
+    // `agent.get(url).call()` turns 4xx/5xx into `Error::Status`; the engine's
+    // `open_stream` hands back the live stream instead, so the redirect loop and
+    // the status checks live here. `error_text` names the final URL, like the
+    // oracle's `err_url` (which reads `get_url()`).
+    let (mut up, final_url) = match open_following(url, read_secs) {
+        Ok(pair) => pair,
+        Err(message) => return Err(message),
+    };
+    let status = up.status;
+    if status >= 400 && status <= 599 {
+        return Err(error_text(status, final_url.as_str()));
+    }
+    if status != 200 {
+        return Err(format!("{} {} for url: {}", status, reason(status), url));
+    }
+
+    // Create the parent unless it is empty (root) — the oracle's
+    // `.parent().filter(|parent| !parent.as_os_str().is_empty())`. The scratch
+    // image ships no /tmp, so the cache directory has to come with the file.
+    let parent = path.as_path().parent();
+    match parent {
+        Some(parent) => {
+            let is_empty = match parent.to_str() {
+                Some("") => true,
+                _ => false,
+            };
+            if !is_empty {
+                let parent_text = match parent.to_str() {
+                    Some(text) => text.to_string(),
+                    None => parent.to_string_lossy().into_owned(),
+                };
+                match fs::create_dir_all(parent) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        return Err(format!("creating {}: {}", parent_text, io_text(&err)));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+
+    // The oracle's temp name: `<file name>.m3u-to-strm.part` in the target's
+    // directory, with a `"download"` fallback for a path with no file name.
+    let name_text = match path.as_path().file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => "download".to_string(),
+    };
+    let temp = path.as_path().with_file_name(format!("{}.m3u-to-strm.part", name_text));
+    let temp_text = match temp.as_path().to_str() {
+        Some(text) => text.to_string(),
+        None => temp.as_path().to_string_lossy().into_owned(),
+    };
+    let base_text = match path.as_path().to_str() {
+        Some(text) => text.to_string(),
+        None => path.as_path().to_string_lossy().into_owned(),
+    };
+
+    // The oracle streams through `stream_to`; here `OpenStream::pipe_to` does
+    // the copying (and the chunked decoding), with `DownloadSink` validating
+    // UTF-8 per chunk before the bytes reach the file. A stream failure removes
+    // the temporary file, exactly like the oracle.
+    let file = match fs::File::create(temp.as_path()) {
+        Ok(f) => f,
+        Err(err) => {
+            return Err(format!("writing {}: {}", temp_text, io_text(&err)));
+        }
+    };
+    let mut sink = DownloadSink {
+        file: file,
+        utf8: Utf8Stream::new(),
+        temp_text: temp_text,
+        err: None,
+    };
+    match up.pipe_to(&mut sink) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = fs::remove_file(temp.as_path());
+            match sink.err {
+                Some(message) => return Err(message),
+                None => return Err(format!("reading the playlist: {}", err.message())),
+            }
+        }
+    }
+    match sink.finish() {
+        Ok(()) => {}
+        Err(message) => {
+            let _ = fs::remove_file(temp.as_path());
+            return Err(message);
+        }
+    }
+    match fs::rename(temp.as_path(), path.as_path()) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(format!(
+            "renaming {} to {}: {}",
+            sink.temp_text,
+            base_text,
+            io_text(&err)
+        )),
+    }
+}
+
 #[test]
 fn a_character_split_between_reads_is_not_an_error() {
     let mut stream = Utf8Stream::new();
@@ -318,4 +671,263 @@ fn query_encoding_matches_requests() {
 #[test]
 fn unreserved_characters_are_left_alone() {
     assert_eq!(query_string(&[("k", "aZ09-_.~")]).as_str(), "k=aZ09-_.~");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the mock-server harness the engine's own tests use, plus the oracle's
+// `src/http.rs` tests that cross the transport boundary.
+// ---------------------------------------------------------------------------
+
+/// Bind an ephemeral loopback listener, spawn a thread that answers `accepts`
+/// connections with the given raw responses (one per connection), and return
+/// the port. The engine's test harness, copied: each test runs in its own
+/// process, so the detached threads are harmless.
+#[cfg(test)]
+fn spawn_server(responses: Vec<Vec<u8>>, accepts: usize) -> u16 {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => panic!("bind: {}", e),
+    };
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => panic!("local_addr: {}", e),
+    };
+    let dup = match listener.try_clone() {
+        Ok(l) => l,
+        Err(e) => panic!("try_clone: {}", e),
+    };
+    thread::spawn(move || {
+        let mut i = 0usize;
+        while i < accepts {
+            match dup.accept() {
+                Ok((mut stream, _peer)) => {
+                    let mut req = [0u8; 8192];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(&responses[i][..]);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    i = i + 1;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    port
+}
+
+/// Serve the raw responses over loopback — one connection per response — and
+/// return the URL to fetch.
+#[cfg(test)]
+fn serve_raw(responses: Vec<Vec<u8>>) -> String {
+    let count = responses.len();
+    let port = spawn_server(responses, count);
+    format!("http://127.0.0.1:{}/playlist.m3u", port)
+}
+
+/// A response head only, terminated by the blank line.
+#[cfg(test)]
+fn head_response(head: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let bytes = head.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    out
+}
+
+/// A 200 response with `Content-Length`, like the oracle's `serve_once`.
+#[cfg(test)]
+fn ok_response(body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\r\n",
+        body.len()
+    );
+    let mut out = head_response(head.as_str());
+    let mut i = 0usize;
+    while i < body.len() {
+        out.push(body[i]);
+        i = i + 1;
+    }
+    out
+}
+
+/// Read a whole file back, byte for byte.
+#[cfg(test)]
+fn read_file_bytes(path: &PathBuf) -> Vec<u8> {
+    let mut file = match fs::File::open(path.as_path()) {
+        Ok(f) => f,
+        Err(e) => panic!("open: {}", e),
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut i = 0usize;
+                while i < n {
+                    out.push(buf[i]);
+                    i = i + 1;
+                }
+            }
+            Err(e) => panic!("read: {}", e),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_playlist_larger_than_the_string_limit_downloads() {
+    // The oracle's comment: ureq's into_string gives up at 10 MB; a real
+    // subscriber playlist measured 80 MB. Rattle has no such limit, but the
+    // streaming copy has to handle the size anyway.
+    let line = "#EXTINF:-1 tvg-name=\"Channel\",Channel\nhttp://x/1.ts\n";
+    let mut body = String::new();
+    let mut count = 0usize;
+    while count < 400000 {
+        body.push_str(line);
+        count = count + 1;
+    }
+    let size = body.len();
+    if size <= 10 * 1024 * 1024 {
+        panic!("fixture must exceed 10 MB");
+    }
+    let root = std::env::temp_dir().join("m3u-http-large");
+    let target = root.join("playlist.m3u");
+    let _ = fs::remove_dir_all(root.as_path());
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(ok_response(body.as_bytes()));
+    let url = serve_raw(responses);
+    fetch_to_file(&url, &target, None).unwrap();
+    let downloaded = read_file_bytes(&target);
+    assert_eq!(downloaded.len(), size);
+    let temp = root.join("playlist.m3u.m3u-to-strm.part");
+    match fs::File::open(temp.as_path()) {
+        Ok(_) => panic!("the temporary file must be gone"),
+        Err(_) => {}
+    }
+    let _ = fs::remove_dir_all(root.as_path());
+}
+
+#[test]
+fn a_body_that_is_not_utf8_is_an_error_and_is_not_kept() {
+    let root = std::env::temp_dir().join("m3u-http-badutf8");
+    let target = root.join("playlist.m3u");
+    let _ = fs::remove_dir_all(root.as_path());
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(ok_response(b"#EXTM3U\n#EXTINF:-1 tvg-name=\"Bad \xff\xfe name\"\n"));
+    let url = serve_raw(responses);
+    let result = fetch_to_file(&url, &target, None);
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("expected an invalid-UTF-8 error"),
+    };
+    if !err.contains("not valid UTF-8") {
+        panic!("unexpected error: {}", err);
+    }
+    match fs::File::open(target.as_path()) {
+        Ok(_) => panic!("a rejected playlist must not land"),
+        Err(_) => {}
+    }
+    let _ = fs::remove_dir_all(root.as_path());
+}
+
+#[test]
+fn a_download_lands_in_a_directory_that_does_not_exist_yet() {
+    let root = std::env::temp_dir().join("m3u-http-nested");
+    let target = root.join("nested/tmp/playlist.m3u");
+    let _ = fs::remove_dir_all(root.as_path());
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(ok_response(b"#EXTM3U\n"));
+    let url = serve_raw(responses);
+    fetch_to_file(&url, &target, None).unwrap();
+    let downloaded = read_file_bytes(&target);
+    let text = match String::from_utf8(downloaded) {
+        Ok(t) => t,
+        Err(_) => panic!("downloaded body is not valid UTF-8"),
+    };
+    assert_eq!(text.as_str(), "#EXTM3U\n");
+    let _ = fs::remove_dir_all(root.as_path());
+}
+
+#[test]
+fn a_redirect_chain_is_followed_and_the_body_lands() {
+    let root = std::env::temp_dir().join("m3u-http-redirect");
+    let target = root.join("playlist.m3u");
+    let _ = fs::remove_dir_all(root.as_path());
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(head_response("HTTP/1.1 302 Found\r\nLocation: /final.m3u\r\n\r\n"));
+    responses.push(ok_response(b"#EXTM3U redirected\n"));
+    let url = serve_raw(responses);
+    fetch_to_file(&url, &target, None).unwrap();
+    let downloaded = read_file_bytes(&target);
+    let text = match String::from_utf8(downloaded) {
+        Ok(t) => t,
+        Err(_) => panic!("downloaded body is not valid UTF-8"),
+    };
+    assert_eq!(text.as_str(), "#EXTM3U redirected\n");
+    let _ = fs::remove_dir_all(root.as_path());
+}
+
+#[test]
+fn get_text_returns_the_body_for_200() {
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(ok_response(b"#EXTM3U\n#EXTINF:-1,Caf\xc3\xa9\n"));
+    let url = serve_raw(responses);
+    let text = get_text(&url, 10).unwrap();
+    assert_eq!(text.as_str(), "#EXTM3U\n#EXTINF:-1,Café\n");
+}
+
+#[test]
+fn get_text_maps_4xx_and_5xx_to_the_status_message() {
+    let mut not_found: Vec<Vec<u8>> = Vec::new();
+    not_found.push(head_response("HTTP/1.1 404 Not Found\r\n\r\n"));
+    let missing = serve_raw(not_found);
+    let first = get_text(&missing, 10);
+    let first_err = match first {
+        Err(e) => e,
+        Ok(_) => panic!("expected a status error"),
+    };
+    let want = format!("HTTP status code 404 when fetching {}", missing);
+    assert_eq!(first_err.as_str(), want.as_str());
+
+    let mut server_error: Vec<Vec<u8>> = Vec::new();
+    server_error.push(head_response("HTTP/1.1 500 Internal Server Error\r\n\r\n"));
+    let broken = serve_raw(server_error);
+    let second = get_text(&broken, 10);
+    let second_err = match second {
+        Err(e) => e,
+        Ok(_) => panic!("expected a status error"),
+    };
+    let want = format!("HTTP status code 500 when fetching {}", broken);
+    assert_eq!(second_err.as_str(), want.as_str());
+}
+
+#[test]
+fn get_text_reports_other_non_200_statuses_with_the_reason() {
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    responses.push(head_response("HTTP/1.1 204 No Content\r\n\r\n"));
+    let url = serve_raw(responses);
+    let result = get_text(&url, 10);
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("expected a status error"),
+    };
+    let want = format!("204  for url: {}", url);
+    assert_eq!(err.as_str(), want.as_str());
+}
+
+#[test]
+fn io_text_shapes_os_errors_like_the_oracle() {
+    let os_err = io::Error::from_raw_os_error(2);
+    assert_eq!(io_text(&os_err).as_str(), "entity not found (os error 2)");
+    let custom = io::Error::other("boom");
+    assert_eq!(io_text(&custom).as_str(), "boom");
+}
+
+#[test]
+fn error_text_shapes_status_messages() {
+    let want = "HTTP status code 404 when fetching http://x/p.m3u";
+    assert_eq!(error_text(404, "http://x/p.m3u").as_str(), want);
 }

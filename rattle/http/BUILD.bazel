@@ -1,15 +1,15 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# Port of the pure, transport-independent half of src/http.rs (the Rust
-# oracle, v2.2.0): percent-encoding (query_string/encode_into), HTTP reason
-# phrases (reason), and the streaming UTF-8 validator (Utf8Stream). The
-# transport-coupled functions (get_text, fetch_to_file, io_text, agent,
-# error_text, status_of) land in a later milestone with the vendored
-# //httpclient engine; this crate is std-only.
+# Port of src/http.rs (the Rust oracle, v2.2.0): the pure half —
+# percent-encoding (query_string/encode_into), HTTP reason phrases (reason),
+# and the streaming UTF-8 validator (Utf8Stream) — plus the transport half
+# (get_text, fetch_to_file, error_text, io_text), which runs on the vendored
+# //httpclient engine.
 rattle_library(
     name = "http",
     deps = [
         "@rattle//library/std",
+        "//httpclient",
     ],
 )
 
