@@ -5,7 +5,7 @@
 // The Rust reference (src/http.rs) is reqwest-based; this crate reproduces
 // the wire behaviour the proxy actually depends on, by hand:
 //
-//   * No TLS: production upstream is plain http:// (backup1.example), so
+//   * No TLS: production upstream is plain http://, so
 //     https:// URLs are rejected with an error instead of dialed. TLS is a
 //     documented gap, not a silent mismatch.
 //   * Requests send `Connection: close` and the response is read to EOF.
