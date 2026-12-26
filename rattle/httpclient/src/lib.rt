@@ -560,7 +560,7 @@ fn hex_digit(b: u8) -> Option<u8> {
 /// Resolve a Location header against the request URL: absolute values pass
 /// through, `/...` values keep the base scheme/host/port, and bare names
 /// replace the base path's last segment.
-fn resolve_location(base: &str, location: &str) -> String {
+pub fn resolve_location(base: &str, location: &str) -> String {
     match Url::parse(location) {
         Ok(u) => {
             if !u.host.as_str().is_empty() {
