@@ -2,7 +2,15 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-26 — **reviewer note (2026-12-26 02:40) CLOSED**: the 184
+Last updated: 2026-12-26 — **http pure-core port landed** (`rattle/http`, b105391,
+5/5 tests green, AnTT contracts + theorem + typing verified on Tower): the
+transport-independent half of `src/http.rs` (percent-encoding
+`query_string`/`encode_into` — space→`+`, non-ASCII→`%XX` upper-hex — plus
+`reason` and the streaming `Utf8Stream` validator). The HTTP engine is vendored
+from the sibling port (`rattle/httpcommon` + `rattle/httpclient`, 0367387, both
+test targets green, credential scan clean) for the deferred engine-backed
+functions (`get_text`/`fetch_to_file`/`io_text`). Full suite now 12/12 targets.
+Before that: **reviewer note (2026-12-26 02:40) CLOSED**: the 184
 `should_filter_channel` parity cases are now replayed by `rattle/config` — a new
 `tools/gen_parity.py` generates a table-driven test from `tests/fixtures/parity.json`
 into `config/src/lib.rt` (generated section between markers, like the naming crate);
@@ -32,7 +40,9 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Nine production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Nine production crates are green on Tower, plus the **http pure core**
+(`rattle/http`, 5/5) and the **vendored HTTP engine** (`httpcommon` + `httpclient`,
+both green): **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
 proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
 tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
@@ -218,6 +228,30 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   `#[derive(Drop)]` on `Entry` + `Fs` (core idiom, `library/core/src/str/parts.rt`). (3)
   `RefPath` (from `.parent()`/`.file_name()`) has no `as_path` — pass it directly to
   `AsPath`-taking fns (`fs::create_dir_all(parent)`). 7/7 green; suite 9/9 EXIT=0.
+- **HTTP engine vendored** (`rattle/httpcommon/`, `rattle/httpclient/`, 0367387,
+  2026-12-26): the sibling port's HTTP engine copied verbatim (same `@rattle`
+  toolchain via `local_path_override`; the sibling builds with the identical
+  toolchain). `httpcommon` is std-only (`Url` + range helpers); `httpclient` builds
+  on it (`get`/`fetch_once`/`open_stream`/`pipe_to` + mock-server tests). Both test
+  targets green on Tower uncached (`//httpcommon:httpcommon_test` +
+  `//httpclient:httpclient_test`, exit 0, both ok). Credential scan clean — the only
+  host-like hits are `listener.local_addr()` method calls in tests that bind
+  `127.0.0.1:0` mock servers. Not modified.
+- **`http` crate pure core complete and green** (`rattle/http/`, b105391, 2026-12-26):
+  the transport-independent half of `src/http.rs` — `query_string`/`encode_into`
+  (percent-encoding: unreserved left alone, space → `+`, every other byte → `%XX`
+  upper-hex, so `é` → `%C3%A9`), `reason` (status → reason phrase), and the
+  streaming `Utf8Stream` validator (`push`/`finish`, error at the offending byte).
+  5/5 tests green on the first build, AnTT "Checking the contracts / theorem /
+  typing" verified for `//http:http`. **Documented deviation:** `Utf8Stream` uses a
+  hand-rolled `utf8_prefix` scanner instead of the oracle's `core::str::from_utf8` +
+  `Utf8Error::valid_up_to`/`error_len` (those accessors exist in the Rattle std, but
+  no user crate here has been shown to reach `core::str` items from a
+  `rattle_library`); it reproduces the oracle's observable behaviour exactly (a char
+  split across reads is buffered; a mid-char or invalid byte errors at the right
+  position). **Deferred** to the engine-backed milestone (needs `//httpclient` + a
+  mock-server harness + a temp-dir helper): `get_text`, `fetch_to_file`, `io_text`,
+  `agent`, `error_text`, `status_of`.
 
 ## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
@@ -240,10 +274,10 @@ Nothing was lost, but `rattle/` had never been committed.
 
 ## Resume note (2026-12-26, latest)
 
-`fsx` (e74cb75, 7/7) is done — suite 9/9 uncached (EXIT=0), Tower in sync; the reviewer
-note (2026-12-26 02:40) is CLOSED (config 184-case parity replay, ec290f7 + b1eb7e9).
-Next in order: the rest of item 5's IO crates — http (hand-rolled HTTP/1.1 over raw TCP,
-adapt sibling httpclient), emby client, strm, runner, app/main. BRIEF risk #1
+`http` pure core (b105391, 5/5) + the vendored engine (`httpcommon` + `httpclient`,
+0367387) are done — suite 12/12 uncached (EXIT=0), Tower in sync. Next in order: the
+engine-backed half of http (`get_text`/`fetch_to_file`/`io_text` over the vendored
+`//httpclient`, with mock-server tests), then emby client, strm, runner, app/main. BRIEF risk #1
 (`read_dir`) is RESOLVED — signature read off Tower 2026-12-25: `fs/directory.rt:40`
 `pub fn read_dir<P: AsPath + Drop>(path: P) -> io::Result<ReadDir>`; `ReadDir` is an
 `Iterator<Item = io::Result<DirEntry>>` over a 4096-byte `getdents64` buffer (lazy — fine
@@ -448,9 +482,11 @@ end-to-end tests:
    PASSED `//config:config_test`.
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): ~~log~~ DONE (c94e1a1,
    19/19 — hand-rolled TZif + civil-from-days timestamp machinery, see "Done"), ~~fsx~~
-   DONE (e74cb75, 7/7 — cached fs view, atomic write + rename, see "Done"), then http
-   (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm,
-   runner, app/main.
+   DONE (e74cb75, 7/7 — cached fs view, atomic write + rename, see "Done"), http
+   PURE CORE DONE (b105391, 5/5 — percent-encoding + reason + Utf8Stream, see "Done")
+   with the engine vendored (0367387); STILL OPEN: the engine-backed http
+   (`get_text`/`fetch_to_file`/`io_text` over `//httpclient` + mock-server tests),
+   then emby client, strm, runner, app/main.
 6. **Differential test**: Rust oracle (rust:1-bookworm, `cargo test --locked` → binary) vs
    Rattle on the same fixtures + a large generated playlist; output trees byte-identical;
    record time + memory for both.
@@ -490,8 +526,10 @@ end-to-end tests:
   (the `media_url` precedent). So termination/no-OOB for the full `parse` hold by construction
   (monotonic `index`, guarded reads) + the proved index arithmetic + the 13 tests; the old
   "the tactics cannot reach it" wording was wrong for the index arithmetic and is corrected in
-  the playlist/pytext doc comments. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is
-  still NOT YET — it moves with the http crate (item 5).
+  the playlist/pytext doc comments. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is now PORTED
+  (`rattle/http`, b105391) — TESTED (5/5), not `#[total]`-proved; it validates with a
+  hand-rolled `utf8_prefix` byte scanner (see "Done"). The engine-backed http
+  functions remain open (item 5).
 
 Do not weaken a contract, add an axiom, use `proved = False`, or skip a test to get green.
 List unproved items here honestly. IO code is not proved.
@@ -513,8 +551,9 @@ List unproved items here honestly. IO code is not proved.
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
   naming unit tests: 37/37 pass; config: 14/14 (13 unit + the generated 184-case
   `parity_should_filter_channel` replay); playlist: 13/13; paths: 9/9; log: 19/19;
-  fsx: 7/7 (4 ported oracle tests + 3 pure-helper tests; `bazel test //...` → "Executed 9
-  out of 9 tests: 9 tests pass", rerun uncached after the fsx crate; see Test commands).
+  fsx: 7/7 (4 ported oracle tests + 3 pure-helper tests); http: 5/5 (pure core, b105391);
+  `bazel test //...` → "Executed 12 out of 12 tests: 12 tests pass", rerun uncached after
+  the http crate + vendored engine; see Test commands.
 - naming/config/playlist: TESTED, not proved as whole functions — scoping decisions recorded
   under "AnTT proofs required" above (the oracle pins the behaviour through the 192 generated
   parity cases plus hand-written engine/coverage/regression and parser tests). NOTE: the
@@ -537,8 +576,8 @@ List unproved items here honestly. IO code is not proved.
   MODEL ONLY — not proved for `parse`, not called by production. Full record, the exact
   first-failure error and the `+1`-invariant diagnosis are under "Reviewer note (2026-12-25
   14:40) — ATTEMPTED". Still open: the `String`/`Vec` building around the cores, the `&str`
-  conversions, `py_trim`/`py_split_lines` char-boundary slicing, and `Utf8Stream` (pending the
-  http crate).
+  conversions, and `py_trim`/`py_split_lines` char-boundary slicing. `Utf8Stream` is now
+  ported + tested (`rattle/http`, b105391) but not `#[total]`-proved (hand-rolled byte scanner).
 - **log: TESTED, not proved** (c94e1a1, 2026-12-26) — IO-bearing (Mutex, stdout sink,
   zoneinfo file read) and `String`-building, like naming/media_url/paths; the civil-time
   arithmetic (floor division, Hinnant civil-from-days, TZif binary search) is pure but not
@@ -549,16 +588,22 @@ List unproved items here honestly. IO code is not proved.
 - Port-specific proofs (sanitize, parser/UTF-8 termination): sanitize SCOPED HONESTLY (the
   clause is unachievable without breaking parity — `safe_filename("..") == ".."` is pinned by
   parity.json); parser termination/no-OOB now has its index arithmetic PROVED (loopprobe) with
-  the rest held by construction + 13 tests; Utf8Stream pending the http crate. Sibling
+  the rest held by construction + 13 tests; Utf8Stream is ported + tested (b105391), not proved.
+  Sibling
   DESIGN.md:307 warns "Library contracts mostly missing → can't prove properties that depend
   on std internals" — that still applies to the String/Vec building, but NOT to the index
   arithmetic, which hand-written loop invariants do reach (proven this session).
 
 ## Regressions
 
-- TLS/https: the sibling HTTP client is http:// only. The production upstream is plain
-  http:// so no TLS is needed for parity. Pending decision: whether to reject https URLs at
-  startup with a clear error. (Not yet done.)
+- TLS/https: the vendored HTTP engine (`//httpclient`) is http:// only — its `prepare()`
+  rejects https with "only http:// upstreams are supported (TLS is not implemented)". The
+  oracle's `src/http.rs` uses ureq, which DOES support https, so this is a real regression
+  against the oracle. The production upstream is plain http:// (no TLS needed for parity),
+  but per the BRIEF the engine-backed http functions must reject https URLs at startup with
+  a clear error and never fall back silently. NOT YET WIRED: the engine-backed http
+  functions (`get_text`/`fetch_to_file`/`io_text`) are deferred, so the https-rejection path
+  is not yet in shipped code. Tracked as the first task of the engine-backed http milestone.
 
 ## Blockers
 
@@ -566,12 +611,12 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 9 out of 9 tests: 9 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 14, playlist 13, paths 9, log 19, fsx 7).
+  → "Executed 12 out of 12 tests: 12 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  config 14, playlist 13, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 5).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
