@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Line logger ported from src/log.rs (m3u-to-strm v2.2.0): level gating,
+# "YYYY-MM-DD HH:MM:SS - LEVEL - message" stdout lines, capture sink for
+# tests, and the M3U_PARALLEL_HTTP knob. Rattle std has no timezone support
+# (verified 2026-12-26), so chrono::Local's rendering is reproduced with a
+# bounds-checked TZif parser + binary-search offset lookup; see the crate
+# docs for the exact resolution chain and the documented deviations.
+rattle_library(
+    name = "log",
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "log_test",
+    size = "small",
+    crate = ":log",
+)

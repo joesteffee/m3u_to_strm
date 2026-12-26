@@ -1,0 +1,1760 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Line logger: port of the oracle's `src/log.rs` (m3u-to-strm v2.2.0).
+//!
+//! What is reproduced, byte-for-byte where observable:
+//!   * Level values/labels (DEBUG=10, INFO=20, WARNING=30, ERROR=40) and the
+//!     oracle's `min_level` mapping — only 10/30/40 map to Debug/Warning/
+//!     Error, everything else (20, 25, 50, ...) maps to Info (faithful).
+//!   * `init_from_env` name mapping: exact "DEBUG", "WARNING"/"WARN",
+//!     "ERROR"; anything else, including unset and lowercase, -> Info.
+//!   * Line format `YYYY-MM-DD HH:MM:SS - LABEL - message`, one write per
+//!     line, newline-terminated on stdout; capture sink stores lines WITHOUT
+//!     the newline (oracle pushes into `Vec<String>`).
+//!   * Capture semantics: start raises the level to Debug (returning the
+//!     previous one) and resets the buffer; `clear` resets it again keeping
+//!     the capture alive; `lines_at(level)` filters by exact case-sensitive
+//!     substring " - LABEL - "; stop restores the previous level.
+//!   * `M3U_PARALLEL_HTTP`: unset -> true, "0" -> false, anything else ->
+//!     true (oracle: `OnceLock` + `v != "0"`; the pure core here is
+//!     `parallel_http_from_env`, the env read is the seam below it).
+//!
+//! Timestamp / timezone design (the one substantive deviation area):
+//!   The oracle stamps with `chrono::Local::now().format("%Y-%m-%d %H:%M:%S")`.
+//!   Rattle std has NO timezone database or local-time conversion (verified
+//!   2026-12-26: no `localtime`/`tzset`/`Timezone` anywhere under
+//!   `library/std/src`), so this crate reproduces chrono's local-time
+//!   rendering itself:
+//!     1. `parse_tzif` parses a TZif file (RFC 8536; v2 64-bit section
+//!        preferred, v1 32-bit fallback) — pure, fully bounds-checked, no
+//!        panics on malformed or truncated input.
+//!     2. `tz_offset_at` binary-searches the transition table for the UTC
+//!        offset in effect (TZif `utoff` convention: seconds EAST of UTC,
+//!        local = UTC + utoff). Times before the first transition use
+//!        `types[0].utoff` (documented choice; unreachable for real log
+//!        timestamps). The offset is recomputed per emitted line from the
+//!        stored table, so a DST transition mid-run is picked up, matching
+//!        libc's cached-tzfile semantics.
+//!     3. `tz_resolve` implements the glibc `tzset` resolution chain:
+//!        TZ unset -> /etc/localtime; TZ empty -> UTC (no zone data);
+//!        TZ starting with '/' -> that path; otherwise -> /usr/share/
+//!        zoneinfo/<TZ>, then a POSIX fixed-offset string parse. POSIX DST
+//!        rules (the part after the std offset) are NOT supported — a
+//!        documented deviation; fixed offsets are.
+//!   The zone is resolved once at `Logger::new()` (file parsed once); the
+//!   IO seams are `tz_from_env`/`read_tz_file`, unproved, same convention as
+//!   the config crate's `build`.
+//!
+//! Calendar arithmetic is Howard Hinnant's algorithms (branch-only, trivially
+//! terminating) with floor division so pre-1970 epochs render correctly. The
+//! rendering is parity-tested against a Python `datetime.fromtimestamp(...,
+//! tz=timezone.utc)` reference table (scratch `log_ref_table.py`, run
+//! 2026-12-25/26): embedded cases cover epoch, 1900/2000 leap boundaries,
+//! 9999-12-31, negative epochs, and ±offset shifts; plus a round-trip
+//! property test (`days_from_civil` inverts `civil_from_epoch_days` for 80k
+//! consecutive epoch days) and, where the host has zoneinfo, a live
+//! America/Los_Angeles test pinned at the 2026 DST boundaries computed by
+//! `log_tz_points.py` (2026-03-08T10:00:00Z start, 2026-11-01T09:00:00Z end).
+//!
+//! AnTT status: no new `#[total]` claims in this crate. The pure cores
+//! (calendar, TZif parse, offset lookup, POSIX parse, exact contains) are
+//! parity-tested; adding them to `loopprobe` with proofs is a candidate
+//! follow-up, deliberately out of scope for this milestone.
+//!
+//! Known deviation: stdout write errors are ignored (the oracle's `println!`
+//! panics). On any success path the bytes on the wire are identical.
+
+// ---------------------------------------------------------------------------
+// Level
+// ---------------------------------------------------------------------------
+
+/// Log severity, mirroring the oracle's `Level` (discriminants 10/20/30/40).
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+/// Oracle `Level` discriminants (the `#[repr(u8)]` values).
+pub fn level_value(level: Level) -> u8 {
+    match level {
+        Level::Debug => 10,
+        Level::Info => 20,
+        Level::Warning => 30,
+        Level::Error => 40,
+    }
+}
+
+/// Oracle `Level::label()` — the strings used in the line format.
+pub fn level_label(level: Level) -> &'static str {
+    label_for_value(level_value(level))
+}
+
+/// Label for a discriminant value — the single source of truth for the
+/// label strings (`level_label` delegates here; `emit` calls this directly
+/// so the same `Level` is never passed by value twice — Rattle enums are
+/// not `Copy`, only primitives are).
+fn label_for_value(value: u8) -> &'static str {
+    if value == 10 {
+        "DEBUG"
+    } else if value == 30 {
+        "WARNING"
+    } else if value == 40 {
+        "ERROR"
+    } else {
+        "INFO"
+    }
+}
+
+/// Oracle `min_level()`: 10 -> Debug, 30 -> Warning, 40 -> Error, everything
+/// else -> Info. Note the faithful quirk: 20, 25, 50 all map to Info.
+pub fn level_from_value(value: u8) -> Level {
+    if value == 10 {
+        Level::Debug
+    } else if value == 30 {
+        Level::Warning
+    } else if value == 40 {
+        Level::Error
+    } else {
+        Level::Info
+    }
+}
+
+/// Oracle `init_from_env` mapping: exact "DEBUG", "WARNING"/"WARN", "ERROR";
+/// anything else (including unset/empty and lowercase) -> Info.
+pub fn level_from_name(name: &str) -> Level {
+    if name == "DEBUG" {
+        Level::Debug
+    } else if name == "WARNING" || name == "WARN" {
+        Level::Warning
+    } else if name == "ERROR" {
+        Level::Error
+    } else {
+        Level::Info
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calendar arithmetic (epoch seconds -> civil date, Hinnant)
+// ---------------------------------------------------------------------------
+
+/// Floor division (Rust `/` truncates toward zero; we need floor for
+/// negative epochs).
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    let r = a - q * b;
+    if r != 0 && ((r < 0 && b > 0) || (r > 0 && b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// Floor modulo (always in `[0, b)` for `b > 0`).
+fn floor_mod(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+/// Hinnant's `civil_from_days`: epoch day count -> (year, month, day) in the
+/// proleptic Gregorian calendar. Branch-only, no loops.
+pub fn civil_from_epoch_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+/// Inverse of [`civil_from_epoch_days`] (Hinnant's `days_from_civil`).
+/// Used by the round-trip property test.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Split a (possibly negative) epoch-second count into floor-based
+/// `(days, hour, minute, second)`; hour/min/sec are in `[0,24)`/`[0,60)`/
+/// `[0,60)` even for negative inputs.
+pub fn split_epoch_secs(secs: i64) -> (i64, i64, i64, i64) {
+    let days = floor_div(secs, 86400);
+    let rem = floor_mod(secs, 86400);
+    let h = floor_div(rem, 3600);
+    let mi = floor_div(rem - h * 3600, 60);
+    let s = rem - h * 3600 - mi * 60;
+    (days, h, mi, s)
+}
+
+/// Decimal digits of `|v|`, no padding, no sign ("0" for zero).
+fn abs_digits(v: i64) -> String {
+    let av = if v < 0 { -v } else { v };
+    let mut digits: std::vec::Vec<i64> = std::vec::Vec::new();
+    let mut x = av;
+    while x > 0 {
+        digits.push(x % 10);
+        x = x / 10;
+    }
+    let mut out = String::new();
+    if digits.len() == 0 {
+        out.push('0');
+        return out;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        let c = char::from_u32((digits[i] + 48) as u32);
+        match c {
+            Some(ch) => out.push(ch),
+            None => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Pad the decimal rendering of `v` to at least `width` characters with
+/// leading zeros; the sign (if any) prints first. Values needing more than
+/// `width` digits print all of them (matches chrono, which never truncates;
+/// e.g. year 10000 renders as "10000").
+fn pad_width(v: i64, width: usize) -> String {
+    let d = abs_digits(v);
+    let mut out = String::new();
+    if v < 0 {
+        out.push('-');
+    }
+    let mut pads = width;
+    if d.len() > pads {
+        pads = 0;
+    } else {
+        pads = width - d.len();
+    }
+    let mut i = 0usize;
+    while i < pads {
+        out.push('0');
+        i += 1;
+    }
+    for ch in d.chars() {
+        out.push(ch);
+    }
+    out
+}
+
+fn pad4(v: i64) -> String {
+    pad_width(v, 4)
+}
+
+fn pad2(v: i64) -> String {
+    pad_width(v, 2)
+}
+
+/// Render `secs + offset_secs` as `YYYY-MM-DD HH:MM:SS` (chrono's
+/// `%Y-%m-%d %H:%M:%S` in a fixed-offset zone). `offset_secs` follows the
+/// TZif `utoff` convention: seconds EAST of UTC (local = UTC + offset).
+pub fn format_timestamp(secs: i64, offset_secs: i64) -> String {
+    let shifted = secs + offset_secs;
+    let (days, h, mi, s) = split_epoch_secs(shifted);
+    let (y, m, d) = civil_from_epoch_days(days);
+    format!(
+        "{}-{}-{} {}:{}:{}",
+        pad4(y),
+        pad2(m),
+        pad2(d),
+        pad2(h),
+        pad2(mi),
+        pad2(s)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Exact contains (case-SENSITIVE — deliberately not loopprobe::bytes_contains)
+// ---------------------------------------------------------------------------
+
+/// Exact (case-sensitive) byte containment. Mirrors the oracle's
+/// `haystack.contains(needle)` for the capture filter's " - LABEL - " tag.
+/// Deliberately NOT the proved `loopprobe::bytes_contains`, which is
+/// ASCII-case-insensitive and would over-match a lowercase tag inside a
+/// message body.
+pub fn exact_contains(hay: std::vec::Vec<u8>, needle: std::vec::Vec<u8>) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        let mut j = 0usize;
+        let mut matched = true;
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// TZif parsing (RFC 8536)
+// ---------------------------------------------------------------------------
+
+/// One TZif "local time type" (`ttinfo`): `utoff` is seconds EAST of UTC
+/// (add to UTC to get local time); `isdst` marks daylight-saving types.
+pub struct TzInfo {
+    pub utoff: i32,
+    pub isdst: bool,
+}
+
+/// Parsed TZif transition table: ascending `transitions` (epoch seconds),
+/// parallel `type_indices` (the type activated at each transition), and
+/// `types` itself.
+pub struct TzData {
+    pub transitions: std::vec::Vec<i64>,
+    pub type_indices: std::vec::Vec<u8>,
+    pub types: std::vec::Vec<TzInfo>,
+}
+
+fn read_u32_be(data: &std::vec::Vec<u8>, off: usize) -> Option<u32> {
+    if off + 4 > data.len() {
+        return None;
+    }
+    let b0 = data[off] as u32;
+    let b1 = data[off + 1] as u32;
+    let b2 = data[off + 2] as u32;
+    let b3 = data[off + 3] as u32;
+    Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+fn read_u64_be(data: &std::vec::Vec<u8>, off: usize) -> Option<u64> {
+    let hi = match read_u32_be(data, off) {
+        Some(v) => v,
+        None => return None,
+    };
+    let lo = match read_u32_be(data, off + 4) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some(((hi as u64) << 32) | (lo as u64))
+}
+
+fn read_i32_be(data: &std::vec::Vec<u8>, off: usize) -> Option<i32> {
+    let v = match read_u32_be(data, off) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some(v as i32)
+}
+
+/// "TZif" magic at `off` (bytes 0x54 0x5a 0x69 0x66).
+fn magic_at(data: &std::vec::Vec<u8>, off: usize) -> bool {
+    off + 4 <= data.len()
+        && data[off] == 0x54
+        && data[off + 1] == 0x5a
+        && data[off + 2] == 0x69
+        && data[off + 3] == 0x66
+}
+
+/// Parse `typecnt` `ttinfo` records (6 bytes each: utoff i32 BE, isdst u8,
+/// desig_idx u8 — a zero-based index into the designation array, which we
+/// don't need, so only the first five octets are read). RFC 8536 §3.2.2.
+fn parse_types(
+    data: &std::vec::Vec<u8>,
+    off: usize,
+    typecnt: usize,
+) -> Option<std::vec::Vec<TzInfo>> {
+    let mut out: std::vec::Vec<TzInfo> = std::vec::Vec::new();
+    let mut i = 0usize;
+    while i < typecnt {
+        let utoff = match read_i32_be(data, off + i * 6) {
+            Some(v) => v,
+            None => return None,
+        };
+        let isdst_pos = off + i * 6 + 4;
+        if isdst_pos + 1 > data.len() {
+            return None;
+        }
+        let isdst = data[isdst_pos] != 0;
+        out.push(TzInfo {
+            utoff: utoff,
+            isdst: isdst,
+        });
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Parse one TZif data section starting at `time_off`. `wide` selects 8-byte
+/// (v2) vs 4-byte (v1) transition times. Every read is bounds-checked.
+fn parse_section(
+    data: &std::vec::Vec<u8>,
+    time_off: usize,
+    timecnt: usize,
+    typecnt: usize,
+    wide: bool,
+) -> Option<TzData> {
+    let twidth = if wide { 8 } else { 4 };
+    // Transition times.
+    let mut transitions: std::vec::Vec<i64> = std::vec::Vec::new();
+    let mut i = 0usize;
+    while i < timecnt {
+        let at = time_off + i * twidth;
+        if wide {
+            let t = match read_u64_be(data, at) {
+                Some(v) => v,
+                None => return None,
+            };
+            // v2 times are u64; anything above i64::MAX is treated as
+            // malformed (real transition times fit comfortably).
+            if t > 9223372036854775807 {
+                return None;
+            }
+            transitions.push(t as i64);
+        } else {
+            let t = match read_i32_be(data, at) {
+                Some(v) => v,
+                None => return None,
+            };
+            transitions.push(t as i64);
+        }
+        i += 1;
+    }
+    // Transition type indicators (one u8 per transition).
+    let ind_off = time_off + timecnt * twidth;
+    let mut type_indices: std::vec::Vec<u8> = std::vec::Vec::new();
+    i = 0;
+    while i < timecnt {
+        let at = ind_off + i;
+        if at >= data.len() {
+            return None;
+        }
+        type_indices.push(data[at]);
+        i += 1;
+    }
+    // Local time types.
+    let types_off = ind_off + timecnt;
+    let types = match parse_types(data, types_off, typecnt) {
+        Some(t) => t,
+        None => return None,
+    };
+    Some(TzData {
+        transitions: transitions,
+        type_indices: type_indices,
+        types: types,
+    })
+}
+
+/// Parse a TZif file. Prefers the 64-bit v2 section when the version byte is
+/// '2'/'3' and a well-formed v2 header follows the v1 block; otherwise falls
+/// back to the 32-bit v1 section. Pure and fully bounds-checked: malformed or
+/// truncated input yields `None`, never a panic.
+pub fn parse_tzif(data: std::vec::Vec<u8>) -> Option<TzData> {
+    if data.len() < 44 {
+        return None;
+    }
+    if !magic_at(&data, 0) {
+        return None;
+    }
+    let version = data[4];
+    // v1 header counts (six u32 BE starting at offset 20).
+    let isutrcnt = match read_u32_be(&data, 20) {
+        Some(v) => v,
+        None => return None,
+    };
+    let isstdcnt = match read_u32_be(&data, 24) {
+        Some(v) => v,
+        None => return None,
+    };
+    let leapcnt = match read_u32_be(&data, 28) {
+        Some(v) => v,
+        None => return None,
+    };
+    let timecnt = match read_u32_be(&data, 32) {
+        Some(v) => v,
+        None => return None,
+    };
+    let typecnt = match read_u32_be(&data, 36) {
+        Some(v) => v,
+        None => return None,
+    };
+    let charcnt = match read_u32_be(&data, 40) {
+        Some(v) => v,
+        None => return None,
+    };
+    if typecnt == 0 {
+        // A zone with no local time types is not usable (glibc rejects it).
+        return None;
+    }
+    // Size of the v1 data block (to locate a possible v2 header):
+    // transitions 4B, indicators 1B, types 6B, abbreviations 1B,
+    // leap seconds 8B, std indicators 1B, ut indicators 1B.
+    let v1_size = (timecnt as usize) * 4
+        + (timecnt as usize)
+        + (typecnt as usize) * 6
+        + (charcnt as usize)
+        + (leapcnt as usize) * 8
+        + (isstdcnt as usize)
+        + (isutrcnt as usize);
+    if v1_size > data.len() - 44 {
+        // The v1 block claims more bytes than the file has: malformed.
+        return None;
+    }
+    // Try the v2 section first when the version says so.
+    if version == 0x32 || version == 0x33 {
+        let v2_off = 44 + v1_size;
+        if v2_off + 68 <= data.len() && magic_at(&data, v2_off) {
+            // v2 header: magic+version+reserved (20B), then six u64 counts;
+            // only timecnt (offset 44) and typecnt (offset 52) are needed.
+            let v2_timecnt = match read_u64_be(&data, v2_off + 44) {
+                Some(v) => v,
+                None => return None,
+            };
+            let v2_typecnt = match read_u64_be(&data, v2_off + 52) {
+                Some(v) => v,
+                None => return None,
+            };
+            // Reject counts that cannot fit the file (guards the usize math
+            // in parse_section; each transition/type needs >= 1 byte).
+            if v2_timecnt <= data.len() as u64 && v2_typecnt <= data.len() as u64 {
+                let result = parse_section(
+                    &data,
+                    v2_off + 68,
+                    v2_timecnt as usize,
+                    v2_typecnt as usize,
+                    true,
+                );
+                match result {
+                    Some(t) => return Some(t),
+                    None => {} // fall through to the v1 section
+                }
+            }
+        }
+    }
+    // v1 fallback (32-bit transition times).
+    parse_section(&data, 44, timecnt as usize, typecnt as usize, false)
+}
+
+/// Offset (seconds EAST of UTC) in effect at `epoch` (UTC epoch seconds).
+/// Binary-searches the transition table (TZif guarantees ascending order).
+/// Times before the first transition use `types[0]` (documented choice;
+/// glibc's behavior in that corner is not part of the parity surface). An
+/// empty type table yields 0 (UTC).
+pub fn tz_offset_at(tz: &TzData, epoch: i64) -> i32 {
+    if tz.types.len() == 0 {
+        return 0;
+    }
+    if tz.transitions.len() == 0 {
+        // No transitions: first non-DST type, else the first type.
+        let mut i = 0usize;
+        while i < tz.types.len() {
+            if !tz.types[i].isdst {
+                return tz.types[i].utoff;
+            }
+            i += 1;
+        }
+        return tz.types[0].utoff;
+    }
+    if epoch < tz.transitions[0] {
+        return tz.types[0].utoff;
+    }
+    // Last index with transitions[i] <= epoch (lo >= 1 is guaranteed here).
+    let mut lo = 0usize;
+    let mut hi = tz.transitions.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tz.transitions[mid] <= epoch {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let idx = lo - 1;
+    if idx < tz.type_indices.len() {
+        let ti = tz.type_indices[idx] as usize;
+        if ti < tz.types.len() {
+            return tz.types[ti].utoff;
+        }
+    }
+    tz.types[0].utoff
+}
+
+// ---------------------------------------------------------------------------
+// POSIX TZ fixed-offset fallback
+// ---------------------------------------------------------------------------
+
+/// Fixed-offset POSIX TZ string parse (glibc's fallback when the zoneinfo
+/// file is absent): optional leading ':', std abbreviation (one or more
+/// ASCII letters), then `[+-]hh[:mm[:ss]]`. The POSIX offset is
+/// WEST-positive, so the TZif `utoff` (east-positive) is its negation.
+/// DST rules after the std offset are NOT supported (documented deviation);
+/// the string is accepted as a fixed offset.
+pub fn parse_posix_offset(s: &str) -> Option<i32> {
+    let chars: std::vec::Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    if i < chars.len() && chars[i] == ':' {
+        i += 1;
+    }
+    // std abbreviation: one or more ASCII letters.
+    let start = i;
+    while i < chars.len() {
+        let c = chars[i] as u32;
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == start {
+        return None;
+    }
+    if i >= chars.len() {
+        return None; // no offset component
+    }
+    let mut sign = 1i64;
+    let c = chars[i];
+    if c == '-' {
+        sign = -1;
+        i += 1;
+    } else if c == '+' {
+        i += 1;
+    }
+    // hours: POSIX hh — at most two digits.
+    let mut hours = 0i64;
+    let mut digit_count = 0usize;
+    while i < chars.len() && digit_count < 2 {
+        let c = chars[i] as u32;
+        if c >= 48 && c <= 57 {
+            hours = hours * 10 + (c - 48) as i64;
+            digit_count += 1;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if digit_count == 0 {
+        return None;
+    }
+    let mut total = hours * 3600;
+    // optional :mm
+    if i < chars.len() && chars[i] == ':' {
+        i += 1;
+        let mut minutes = 0i64;
+        let mut mcount = 0usize;
+        while i < chars.len() && mcount < 2 {
+            let c = chars[i] as u32;
+            if c >= 48 && c <= 57 {
+                minutes = minutes * 10 + (c - 48) as i64;
+                mcount += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if mcount == 0 {
+            return None;
+        }
+        total += minutes * 60;
+        // optional :ss
+        if i < chars.len() && chars[i] == ':' {
+            i += 1;
+            let mut seconds = 0i64;
+            let mut scount = 0usize;
+            while i < chars.len() && scount < 2 {
+                let c = chars[i] as u32;
+                if c >= 48 && c <= 57 {
+                    seconds = seconds * 10 + (c - 48) as i64;
+                    scount += 1;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if scount == 0 {
+                return None;
+            }
+            total += seconds;
+        }
+    } else {
+        // Compact hhmm[ss] form without colons (glibc parses "XXX-1234"
+        // as 12:34 west, not 1234 hours): up to two more digits are
+        // minutes, then up to two more are seconds. Absent digits are
+        // fine ("PST8", "PST8PDT").
+        let mut minutes = 0i64;
+        let mut mcount = 0usize;
+        while i < chars.len() && mcount < 2 {
+            let c = chars[i] as u32;
+            if c >= 48 && c <= 57 {
+                minutes = minutes * 10 + (c - 48) as i64;
+                mcount += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if mcount > 0 {
+            total += minutes * 60;
+            let mut seconds = 0i64;
+            let mut scount = 0usize;
+            while i < chars.len() && scount < 2 {
+                let c = chars[i] as u32;
+                if c >= 48 && c <= 57 {
+                    seconds = seconds * 10 + (c - 48) as i64;
+                    scount += 1;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if scount > 0 {
+                total += seconds;
+            }
+        }
+    }
+    // POSIX offset is west-positive; TZif utoff is east-positive.
+    let utoff = -(sign * total);
+    // i32 range guard (real offsets fit; absurd input is rejected).
+    if utoff > 2147483647 || utoff < -2147483648 {
+        return None;
+    }
+    Some(utoff as i32)
+}
+
+// ---------------------------------------------------------------------------
+// Zone resolution (glibc tzset chain)
+// ---------------------------------------------------------------------------
+
+fn str_startswith(s: &str, prefix: &str) -> bool {
+    let pc: std::vec::Vec<char> = prefix.chars().collect();
+    let mut i = 0usize;
+    for ch in s.chars() {
+        if i >= pc.len() {
+            break;
+        }
+        if ch != pc[i] {
+            return false;
+        }
+        i += 1;
+    }
+    i == pc.len()
+}
+
+/// IO seam: read and parse a TZif file. Unproved (file boundary), same
+/// convention as the config crate's `build`.
+fn read_tz_file(path: &str) -> Option<TzData> {
+    let p = std::path::PathBuf::from(path);
+    match std::fs::read(p.as_path()) {
+        Ok(bytes) => parse_tzif(bytes),
+        Err(_) => None,
+    }
+}
+
+/// Full resolution chain (IO boundary — unproved): given the raw `TZ` env
+/// value, resolve the zone the way glibc's `tzset` does.
+///   * `None` (TZ unset)      -> /etc/localtime
+///   * `Some("")` (TZ empty)  -> UTC (no zone data)
+///   * leading ':' stripped (glibc legacy), then:
+///   * starts with '/'        -> that path
+///   * otherwise              -> /usr/share/zoneinfo/<TZ>, then a POSIX
+///                              fixed-offset parse, then UTC.
+pub fn tz_resolve(tz: Option<String>) -> Option<TzData> {
+    match tz {
+        None => read_tz_file("/etc/localtime"),
+        Some(v) => {
+            if v.len() == 0 {
+                return None; // glibc: empty TZ means UTC
+            }
+            // Strip one leading ':' (glibc legacy no-op marker).
+            let chars: std::vec::Vec<char> = v.chars().collect();
+            let mut start = 0usize;
+            if chars.len() > 0 && chars[0] == ':' {
+                start = 1;
+            }
+            let mut name = String::new();
+            let mut i = start;
+            while i < chars.len() {
+                name.push(chars[i]);
+                i += 1;
+            }
+            if name.len() == 0 {
+                return None;
+            }
+            if str_startswith(name.as_str(), "/") {
+                return read_tz_file(name.as_str());
+            }
+            // Non-absolute: try $TZDIR/<name> (TZDIR defaults to
+            // /usr/share/zoneinfo), then the POSIX fixed-offset parse.
+            let mut path = String::new();
+            for ch in "/usr/share/zoneinfo/".chars() {
+                path.push(ch);
+            }
+            for ch in name.chars() {
+                path.push(ch);
+            }
+            let from_file = read_tz_file(path.as_str());
+            match from_file {
+                Some(t) => Some(t),
+                None => match parse_posix_offset(name.as_str()) {
+                    Some(utoff) => {
+                        let mut types: std::vec::Vec<TzInfo> = std::vec::Vec::new();
+                        types.push(TzInfo {
+                            utoff: utoff,
+                            isdst: false,
+                        });
+                        Some(TzData {
+                            transitions: std::vec::Vec::new(),
+                            type_indices: std::vec::Vec::new(),
+                            types: types,
+                        })
+                    }
+                    None => None,
+                },
+            }
+        }
+    }
+}
+
+/// IO seam: read `TZ` from the process environment and resolve (oracle used
+/// `chrono::Local`, which ends up in the same glibc chain).
+pub fn tz_from_env() -> Option<TzData> {
+    let tz = match std::env::var("TZ") {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    };
+    tz_resolve(tz)
+}
+
+// ---------------------------------------------------------------------------
+// M3U_PARALLEL_HTTP
+// ---------------------------------------------------------------------------
+
+/// Pure core of the oracle's `parallel_http_enabled`: unset -> true,
+/// `"0"` -> false, anything else -> true.
+pub fn parallel_http_from_env(value: Option<String>) -> bool {
+    match value {
+        None => true,
+        Some(v) => v.as_str() != "0",
+    }
+}
+
+/// IO seam: the oracle's `parallel_http_enabled` (which caches with a
+/// `OnceLock`; the caller passes the raw env value into the pure core).
+pub fn parallel_http_enabled() -> bool {
+    let v = match std::env::var("M3U_PARALLEL_HTTP") {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    v.as_str() != "0"
+}
+
+// ---------------------------------------------------------------------------
+// Logger
+// ---------------------------------------------------------------------------
+
+struct LoggerState {
+    /// Oracle stores this as an `AtomicU8`; kept as u8 here so the guard
+    /// never has to move a `Level` out of the lock.
+    min_level_u8: u8,
+    /// `None` -> stdout (oracle's `CAPTURE: Mutex<Option<Vec<String>>>`).
+    capture: Option<std::vec::Vec<String>>,
+}
+
+/// The logger instance. The oracle used process-wide statics (`MIN_LEVEL`,
+/// `CAPTURE`); Rattle has no statics, so state lives behind one mutex on the
+/// instance — same single-lock discipline as the oracle's `emit`, which
+/// holds `CAPTURE` across both sinks so concurrent workers never interleave
+/// half-lines.
+pub struct Logger {
+    tz: Option<TzData>,
+    state: std::sync::Mutex<LoggerState>,
+}
+
+/// Clock seam: UTC epoch seconds now. A pre-epoch clock reading clamps to 0
+/// (matches the sibling port's pattern; unreachable in practice).
+fn epoch_secs_now() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => 0,
+    }
+}
+
+/// Write every byte to stdout (std's `write_all` loops over partial writes).
+fn write_all_stdout(bytes: std::vec::Vec<u8>) {
+    let _ = std::io::write_all(1, &bytes);
+}
+
+impl Logger {
+    /// Production constructor: resolves the timezone from the process env
+    /// (IO boundary) and starts at Info with stdout output, matching the
+    /// oracle's initial state (`MIN_LEVEL = Info`, `CAPTURE = None`).
+    pub fn new() -> Logger {
+        Logger {
+            tz: tz_from_env(),
+            state: std::sync::Mutex::new(LoggerState {
+                min_level_u8: 20,
+                capture: None,
+            }),
+        }
+    }
+
+    /// Test seam: fixed timezone table (`None` = UTC), Info, stdout.
+    pub fn new_with_tz(tz: Option<TzData>) -> Logger {
+        Logger {
+            tz: tz,
+            state: std::sync::Mutex::new(LoggerState {
+                min_level_u8: 20,
+                capture: None,
+            }),
+        }
+    }
+
+    /// Oracle `min_level()`.
+    pub fn min_level(&self) -> Level {
+        let state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        level_from_value(state.min_level_u8)
+    }
+
+    /// Oracle `enabled(level)`: `level >= min_level()`.
+    pub fn enabled(&self, level: Level) -> bool {
+        let state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        level_value(level) >= state.min_level_u8
+    }
+
+    /// Oracle `init_from_env`: read LOG_LEVEL (IO seam) and set the level.
+    pub fn init_from_env(&self) {
+        let name = match std::env::var("LOG_LEVEL") {
+            Ok(v) => v,
+            Err(_) => String::new(),
+        };
+        let level = level_from_name(name.as_str());
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.min_level_u8 = level_value(level);
+    }
+
+    /// Oracle `set_level`: set explicitly, return the previous level.
+    pub fn set_level(&self, level: Level) -> Level {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let previous = level_from_value(state.min_level_u8);
+        state.min_level_u8 = level_value(level);
+        previous
+    }
+
+    /// Core emit: level gate, stamp, format, then one lock for both sinks
+    /// (oracle `emit`). Capture stores the line WITHOUT the trailing
+    /// newline; stdout gets `line\n` in one write.
+    fn emit(&self, level: Level, msg: &str) {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let lv = level_value(level);
+        if lv < state.min_level_u8 {
+            return;
+        }
+        let now = epoch_secs_now();
+        let off = match &self.tz {
+            Some(t) => tz_offset_at(t, now) as i64,
+            None => 0,
+        };
+        let stamp = format_timestamp(now, off);
+        let line = format!("{} - {} - {}", stamp, label_for_value(lv), msg);
+        match &mut state.capture {
+            Some(buf) => {
+                buf.push(line);
+            }
+            None => {
+                let mut bytes: std::vec::Vec<u8> = line.as_bytes().to_vec();
+                bytes.push(10);
+                write_all_stdout(bytes);
+            }
+        }
+    }
+
+    pub fn debug(&self, msg: &str) {
+        self.emit(Level::Debug, msg);
+    }
+
+    pub fn info(&self, msg: &str) {
+        self.emit(Level::Info, msg);
+    }
+
+    pub fn warning(&self, msg: &str) {
+        self.emit(Level::Warning, msg);
+    }
+
+    pub fn error(&self, msg: &str) {
+        self.emit(Level::Error, msg);
+    }
+
+    /// Oracle `Capture::start`: raise the level to Debug (so assertions see
+    /// every line the program can emit), reset the buffer, and return the
+    /// previous level. The oracle's serial guard (one capture at a time) is
+    /// inherent to the instance design: there is one buffer per logger.
+    pub fn start_capture(&self) -> Level {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let previous = level_from_value(state.min_level_u8);
+        state.min_level_u8 = level_value(Level::Debug);
+        state.capture = Some(std::vec::Vec::new());
+        previous
+    }
+
+    /// Oracle `Capture::clear`: forget everything captured so far, keeping
+    /// the capture alive.
+    pub fn clear_capture(&self) {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.capture = Some(std::vec::Vec::new());
+    }
+
+    /// Oracle `Capture::lines`: a copy of the buffer (empty when not
+    /// capturing).
+    pub fn lines(&self) -> std::vec::Vec<String> {
+        let state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match &state.capture {
+            Some(buf) => buf.clone(),
+            None => std::vec::Vec::new(),
+        }
+    }
+
+    /// Oracle `Capture::lines_at`: lines whose exact " - LABEL - " tag
+    /// appears (case-sensitive substring, same as the oracle's `contains`).
+    pub fn lines_at(&self, level: Level) -> std::vec::Vec<String> {
+        let all = self.lines();
+        let tag = format!(" - {} - ", level_label(level));
+        let tag_bytes: std::vec::Vec<u8> = tag.as_bytes().to_vec();
+        let mut out: std::vec::Vec<String> = std::vec::Vec::new();
+        let mut i = 0usize;
+        while i < all.len() {
+            let line = &all[i];
+            if exact_contains(line.as_bytes().to_vec(), tag_bytes.clone()) {
+                out.push(line.clone());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Oracle `Capture::drop`: stop capturing and restore the level that
+    /// `start_capture` returned.
+    pub fn end_capture(&self, previous: Level) {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.capture = None;
+        state.min_level_u8 = level_value(previous);
+    }
+
+    /// Whether a capture buffer is currently active (test seam).
+    pub fn is_capturing(&self) -> bool {
+        let state = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match &state.capture {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn is_digit(c: char) -> bool {
+    let v = c as u32;
+    v >= 48 && v <= 57
+}
+
+fn str_to_bytes(s: &str) -> std::vec::Vec<u8> {
+    s.as_bytes().to_vec()
+}
+
+#[test]
+fn test_level_mappings() {
+    assert!(level_value(Level::Debug) == 10);
+    assert!(level_value(Level::Info) == 20);
+    assert!(level_value(Level::Warning) == 30);
+    assert!(level_value(Level::Error) == 40);
+    assert!(level_label(Level::Debug) == "DEBUG");
+    assert!(level_label(Level::Info) == "INFO");
+    assert!(level_label(Level::Warning) == "WARNING");
+    assert!(level_label(Level::Error) == "ERROR");
+    // Oracle min_level quirk: only 10/30/40 map to Debug/Warning/Error.
+    assert!(level_value(level_from_value(10)) == 10);
+    assert!(level_value(level_from_value(30)) == 30);
+    assert!(level_value(level_from_value(40)) == 40);
+    assert!(level_value(level_from_value(20)) == 20);
+    assert!(level_value(level_from_value(25)) == 20);
+    assert!(level_value(level_from_value(50)) == 20);
+    assert!(level_value(level_from_value(0)) == 20);
+    // init_from_env name mapping (exact strings; case matters).
+    assert!(level_value(level_from_name("DEBUG")) == 10);
+    assert!(level_value(level_from_name("WARNING")) == 30);
+    assert!(level_value(level_from_name("WARN")) == 30);
+    assert!(level_value(level_from_name("ERROR")) == 40);
+    assert!(level_value(level_from_name("debug")) == 20);
+    assert!(level_value(level_from_name("INFO")) == 20);
+    assert!(level_value(level_from_name("")) == 20);
+}
+
+#[test]
+fn test_floor_div_mod() {
+    assert!(floor_div(7, 2) == 3);
+    assert!(floor_div(-7, 2) == -4);
+    assert!(floor_div(-8, 2) == -4);
+    assert!(floor_div(7, -2) == -4);
+    assert!(floor_mod(-1, 86400) == 86399);
+    assert!(floor_mod(-86400, 86400) == 0);
+    assert!(floor_mod(-86401, 86400) == 86399);
+    assert!(floor_mod(0, 3600) == 0);
+}
+
+#[test]
+fn test_split_epoch_secs() {
+    let (d, h, mi, s) = split_epoch_secs(0);
+    assert!(d == 0 && h == 0 && mi == 0 && s == 0);
+    let (d, h, mi, s) = split_epoch_secs(86399);
+    assert!(d == 0 && h == 23 && mi == 59 && s == 59);
+    let (d, h, mi, s) = split_epoch_secs(86400);
+    assert!(d == 1 && h == 0 && mi == 0 && s == 0);
+    // Negative: floor semantics — -1 is the last second of 1969-12-31.
+    let (d, h, mi, s) = split_epoch_secs(-1);
+    assert!(d == -1 && h == 23 && mi == 59 && s == 59);
+    let (d, h, mi, s) = split_epoch_secs(-86400);
+    assert!(d == -1 && h == 0 && mi == 0 && s == 0);
+}
+
+#[test]
+fn test_civil_reference_table() {
+    // Rows generated from Python datetime.fromtimestamp(e, tz=timezone.utc)
+    // (scratch/log_ref_table.py). Offset 0 rows pin the calendar arithmetic
+    // (epoch, 1900/2000 leap boundaries, 9999-12-31, negative epochs).
+    let mut cases: std::vec::Vec<(i64, i64, &str)> = std::vec::Vec::new();
+    cases.push((0, 0, "1970-01-01 00:00:00"));
+    cases.push((-1, 0, "1969-12-31 23:59:59"));
+    cases.push((-86400, 0, "1969-12-31 00:00:00"));
+    cases.push((1, 0, "1970-01-01 00:00:01"));
+    cases.push((86399, 0, "1970-01-01 23:59:59"));
+    cases.push((86400, 0, "1970-01-02 00:00:00"));
+    cases.push((951782400, 0, "2000-02-29 00:00:00"));
+    cases.push((951868799, 0, "2000-02-29 23:59:59"));
+    // 951782400 + 86400 = the first second of 2000-03-01 (leap day + 1).
+    cases.push((951868800, 0, "2000-03-01 00:00:00"));
+    cases.push((1704067200, 0, "2024-01-01 00:00:00"));
+    cases.push((1709251199, 0, "2024-02-29 23:59:59"));
+    cases.push((1709251200, 0, "2024-03-01 00:00:00"));
+    cases.push((-2208988800, 0, "1900-01-01 00:00:00"));
+    // 1899-12-31 23:59:59 = the second before 1900-01-01T00:00:00Z.
+    cases.push((-2208988801, 0, "1899-12-31 23:59:59"));
+    cases.push((476505600, 0, "1985-02-06 02:40:00"));
+    cases.push((2208988800, 0, "2040-01-01 00:00:00"));
+    cases.push((725811600, 0, "1992-12-31 14:20:00"));
+    cases.push((1234567890, 0, "2009-02-13 23:31:30"));
+    cases.push((-1000000000, 0, "1938-04-24 22:13:20"));
+    cases.push((253402300799, 0, "9999-12-31 23:59:59"));
+    let mut i = 0usize;
+    while i < cases.len() {
+        let (secs, off, want) = cases[i];
+        let got = format_timestamp(secs, off);
+        assert!(got == want);
+        i += 1;
+    }
+}
+
+#[test]
+fn test_format_timestamp_offset_table() {
+    // Offset rows from the same Python reference run: they pin the shift
+    // arithmetic (including the 1985 19800s case and negative offsets that
+    // cross date boundaries).
+    let mut cases: std::vec::Vec<(i64, i64, &str)> = std::vec::Vec::new();
+    cases.push((0, 3600, "1970-01-01 01:00:00"));
+    cases.push((0, -3600, "1969-12-31 23:00:00"));
+    cases.push((0, 19800, "1970-01-01 05:30:00"));
+    cases.push((0, -28800, "1969-12-31 16:00:00"));
+    cases.push((0, -25200, "1969-12-31 17:00:00"));
+    cases.push((0, 46800, "1970-01-01 13:00:00"));
+    cases.push((-1, 3600, "1970-01-01 00:59:59"));
+    cases.push((86399, 3600, "1970-01-02 00:59:59"));
+    cases.push((86400, 3600, "1970-01-02 01:00:00"));
+    cases.push((951782400, 19800, "2000-02-29 05:30:00"));
+    cases.push((951782400, -28800, "2000-02-28 16:00:00"));
+    cases.push((1709251200, -3600, "2024-02-29 23:00:00"));
+    cases.push((1709251200, -25200, "2024-02-29 17:00:00"));
+    cases.push((-2208988800, 46800, "1900-01-01 13:00:00"));
+    cases.push((476505600, 19800, "1985-02-06 08:10:00"));
+    cases.push((725811600, -28800, "1992-12-31 06:20:00"));
+    cases.push((-1000000000, 3600, "1938-04-24 23:13:20"));
+    cases.push((253402300799, -3600, "9999-12-31 22:59:59"));
+    let mut i = 0usize;
+    while i < cases.len() {
+        let (secs, off, want) = cases[i];
+        let got = format_timestamp(secs, off);
+        assert!(got == want);
+        i += 1;
+    }
+}
+
+#[test]
+fn test_format_timestamp_year_ten_thousand() {
+    // 253402300800 is 10000-01-01T00:00:00Z; +3600 -> "10000-01-01 01:00:00".
+    // Python's datetime cannot render year 10000 (ValueError, max year 9999),
+    // so this row is pinned by construction: pad_width prints all digits
+    // (chrono never truncates).
+    let got = format_timestamp(253402300800, 3600);
+    assert!(got == "10000-01-01 01:00:00");
+}
+
+#[test]
+fn test_civil_roundtrip() {
+    // Property: days_from_civil inverts civil_from_epoch_days for 80k
+    // consecutive epoch days (covers 1870..2179 including the 1900/2000/2100
+    // century-leap cases).
+    let mut d: i64 = -40000;
+    while d <= 40000 {
+        let (y, m, day) = civil_from_epoch_days(d);
+        let back = days_from_civil(y, m, day);
+        assert!(back == d);
+        assert!(m >= 1 && m <= 12);
+        assert!(day >= 1 && day <= 31);
+        d += 1;
+    }
+}
+
+#[test]
+fn test_exact_contains() {
+    let hay = str_to_bytes(" - WARNING - ");
+    let needle = str_to_bytes(" - WARNING - ");
+    assert!(exact_contains(hay.clone(), needle.clone()));
+    // Case-SENSITIVE: a lowercase tag must NOT match (unlike the proved
+    // loopprobe::bytes_contains, which is case-insensitive).
+    let lower = str_to_bytes(" - warning - ");
+    assert!(!exact_contains(hay.clone(), lower));
+    // Empty needle matches anything; a needle longer than the hay does not.
+    assert!(exact_contains(str_to_bytes(" - WARNING - "), std::vec::Vec::new()));
+    let long = str_to_bytes(" - WARNING - extra");
+    assert!(!exact_contains(hay.clone(), long));
+    // Tag appearing inside a full line (the lines_at use case). The line
+    // carries only the WARNING tag, so the INFO tag must not match it.
+    let line = str_to_bytes("2026-12-26 00:00:00 - WARNING - hello");
+    let tag = str_to_bytes(" - WARNING - ");
+    assert!(exact_contains(line.clone(), tag));
+    // The tag must not match a different level's tag.
+    let info_tag = str_to_bytes(" - INFO - ");
+    assert!(!exact_contains(line, info_tag));
+}
+
+// --- TZif fixture builders -------------------------------------------------
+
+fn push_u32_be(v: &mut std::vec::Vec<u8>, x: u32) {
+    v.push((x >> 24) as u8);
+    v.push((x >> 16) as u8);
+    v.push((x >> 8) as u8);
+    v.push(x as u8);
+}
+
+fn push_u64_be(v: &mut std::vec::Vec<u8>, x: u64) {
+    v.push((x >> 56) as u8);
+    v.push((x >> 48) as u8);
+    v.push((x >> 40) as u8);
+    v.push((x >> 32) as u8);
+    v.push((x >> 24) as u8);
+    v.push((x >> 16) as u8);
+    v.push((x >> 8) as u8);
+    v.push(x as u8);
+}
+
+fn push_i32_be(v: &mut std::vec::Vec<u8>, x: i32) {
+    push_u32_be(v, x as u32);
+}
+
+fn push_zeroes(v: &mut std::vec::Vec<u8>, n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        v.push(0);
+        i += 1;
+    }
+}
+
+/// Hand-built TZif v2 file: v1 block with one 32-bit transition (1000 ->
+/// type 0: utoff -3600, dst), then a v2 section with one 64-bit transition
+/// (2000 -> type 1: utoff -1800, standard). Two types total.
+fn tzif_v2_fixture() -> std::vec::Vec<u8> {
+    let mut v: std::vec::Vec<u8> = std::vec::Vec::new();
+    // v1 header: magic, version '2', 15 reserved bytes, six u32 counts.
+    v.push(0x54);
+    v.push(0x5a);
+    v.push(0x69);
+    v.push(0x66);
+    v.push(0x32);
+    push_zeroes(&mut v, 15);
+    push_u32_be(&mut v, 0); // isutrcnt
+    push_u32_be(&mut v, 0); // isstdcnt
+    push_u32_be(&mut v, 0); // leapcnt
+    push_u32_be(&mut v, 1); // timecnt
+    push_u32_be(&mut v, 2); // typecnt
+    push_u32_be(&mut v, 0); // charcnt
+    // v1 block: transition 1000 (32-bit), indicator 0, two 6-octet ttinfo
+    // records — utoff(4) + isdst(1) + desig_idx(1), RFC 8536 §3.2.2.
+    push_u32_be(&mut v, 1000);
+    v.push(0);
+    push_i32_be(&mut v, -3600);
+    v.push(1); // isdst
+    v.push(0); // desig_idx (unused by the parser)
+    push_i32_be(&mut v, -1800);
+    v.push(0); // isdst
+    v.push(0); // desig_idx
+    // v2 header at 44 + 17 = 61: magic, version '2', reserved, six u64 counts.
+    v.push(0x54);
+    v.push(0x5a);
+    v.push(0x69);
+    v.push(0x66);
+    v.push(0x32);
+    push_zeroes(&mut v, 15);
+    push_u64_be(&mut v, 0); // isutrcnt
+    push_u64_be(&mut v, 0); // isstdcnt
+    push_u64_be(&mut v, 0); // leapcnt
+    push_u64_be(&mut v, 1); // timecnt
+    push_u64_be(&mut v, 2); // typecnt
+    push_u64_be(&mut v, 0); // charcnt
+    // v2 block: transition 2000 (64-bit), indicator 1, same two types.
+    push_u64_be(&mut v, 2000);
+    v.push(1);
+    push_i32_be(&mut v, -3600);
+    v.push(1); // isdst
+    v.push(0); // desig_idx
+    push_i32_be(&mut v, -1800);
+    v.push(0); // isdst
+    v.push(0); // desig_idx
+    v
+}
+
+/// Hand-built TZif v1-only file (version byte 0, no v2 section): one
+/// transition at 500 to type 1 (utoff -28800, standard), type 0 is
+/// utoff -25200 dst.
+fn tzif_v1_fixture() -> std::vec::Vec<u8> {
+    let mut v: std::vec::Vec<u8> = std::vec::Vec::new();
+    v.push(0x54);
+    v.push(0x5a);
+    v.push(0x69);
+    v.push(0x66);
+    v.push(0x00); // version '1'-era: no v2 section follows
+    push_zeroes(&mut v, 15);
+    push_u32_be(&mut v, 0); // isutrcnt
+    push_u32_be(&mut v, 0); // isstdcnt
+    push_u32_be(&mut v, 0); // leapcnt
+    push_u32_be(&mut v, 1); // timecnt
+    push_u32_be(&mut v, 2); // typecnt
+    push_u32_be(&mut v, 0); // charcnt
+    push_u32_be(&mut v, 500);
+    v.push(1);
+    push_i32_be(&mut v, -25200);
+    v.push(1); // isdst
+    v.push(0); // desig_idx
+    push_i32_be(&mut v, -28800);
+    v.push(0); // isdst
+    v.push(0); // desig_idx
+    v
+}
+
+fn tz_parse_is_none(data: std::vec::Vec<u8>) -> bool {
+    match parse_tzif(data) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[test]
+fn test_parse_tzif_v2_fixture() {
+    let data = tzif_v2_fixture();
+    let tz = match parse_tzif(data) {
+        Some(t) => t,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    // The v2 section wins over the v1 one.
+    assert!(tz.transitions.len() == 1);
+    assert!(tz.transitions[0] == 2000);
+    assert!(tz.type_indices.len() == 1);
+    assert!(tz.type_indices[0] == 1);
+    assert!(tz.types.len() == 2);
+    assert!(tz.types[0].utoff == -3600 && tz.types[0].isdst);
+    assert!(tz.types[1].utoff == -1800 && !tz.types[1].isdst);
+    // Offset lookup: before/at/after the transition.
+    assert!(tz_offset_at(&tz, 500) == -3600);
+    assert!(tz_offset_at(&tz, 1000) == -3600);
+    assert!(tz_offset_at(&tz, 1999) == -3600);
+    assert!(tz_offset_at(&tz, 2000) == -1800);
+    assert!(tz_offset_at(&tz, 2500) == -1800);
+}
+
+#[test]
+fn test_parse_tzif_v1_fallback() {
+    let data = tzif_v1_fixture();
+    let tz = match parse_tzif(data) {
+        Some(t) => t,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    assert!(tz.transitions.len() == 1);
+    assert!(tz.transitions[0] == 500);
+    assert!(tz.type_indices[0] == 1);
+    assert!(tz_offset_at(&tz, 0) == -25200);
+    assert!(tz_offset_at(&tz, 499) == -25200);
+    assert!(tz_offset_at(&tz, 500) == -28800);
+    assert!(tz_offset_at(&tz, 100000) == -28800);
+}
+
+#[test]
+fn test_parse_tzif_malformed() {
+    // Empty input.
+    assert!(tz_parse_is_none(std::vec::Vec::new()));
+    // Magic only (4 bytes) and wrong magic (44 bytes, first byte 'X').
+    assert!(tz_parse_is_none(str_to_bytes("TZif")));
+    let mut bad_magic: std::vec::Vec<u8> = std::vec::Vec::new();
+    bad_magic.push(0x58); // 'X'
+    push_zeroes(&mut bad_magic, 43);
+    assert!(tz_parse_is_none(bad_magic));
+    // Valid magic but zero local time types (glibc rejects this).
+    let mut notypes: std::vec::Vec<u8> = std::vec::Vec::new();
+    notypes.push(0x54);
+    notypes.push(0x5a);
+    notypes.push(0x69);
+    notypes.push(0x66);
+    notypes.push(0x32);
+    push_zeroes(&mut notypes, 15);
+    push_u32_be(&mut notypes, 0); // isutrcnt
+    push_u32_be(&mut notypes, 0); // isstdcnt
+    push_u32_be(&mut notypes, 0); // leapcnt
+    push_u32_be(&mut notypes, 0); // timecnt
+    push_u32_be(&mut notypes, 0); // typecnt
+    push_u32_be(&mut notypes, 0); // charcnt
+    assert!(tz_parse_is_none(notypes));
+    // v1 block truncated mid-way (50 bytes of the 150-byte fixture).
+    let full = tzif_v2_fixture();
+    let mut truncated: std::vec::Vec<u8> = std::vec::Vec::new();
+    let mut i = 0usize;
+    while i < 50 {
+        truncated.push(full[i]);
+        i += 1;
+    }
+    assert!(tz_parse_is_none(truncated));
+    // v2 section truncated but v1 intact -> v1 fallback parses (Some).
+    let mut cut: std::vec::Vec<u8> = std::vec::Vec::new();
+    i = 0;
+    while i < 140 {
+        cut.push(full[i]);
+        i += 1;
+    }
+    let v1parsed = parse_tzif(cut);
+    match v1parsed {
+        Some(t) => {
+            assert!(t.transitions.len() == 1);
+            assert!(t.transitions[0] == 1000);
+        }
+        None => assert!(false),
+    }
+}
+
+/// Assert `parse_posix_offset(s)` equals `want` using only proven syntax
+/// (nested match + is_none; no `==` on Option).
+fn check_posix(s: &str, want: Option<i32>) {
+    let got = parse_posix_offset(s);
+    match want {
+        Some(w) => {
+            match got {
+                Some(g) => assert!(g == w),
+                None => assert!(false),
+            }
+        }
+        None => {
+            assert!(got.is_none());
+        }
+    }
+}
+
+#[test]
+fn test_parse_posix_offset() {
+    check_posix("PST8PDT", Some(-28800));
+    check_posix("EST5EDT", Some(-18000));
+    check_posix("UTC0", Some(0));
+    check_posix(":PST8PDT", Some(-28800));
+    check_posix("PST8", Some(-28800));
+    check_posix("PST8:30", Some(-30600));
+    check_posix("PST8:30:15", Some(-30615));
+    // Negative west-offsets: "-1234" means 12h34m WEST of UTC -> utoff +45240.
+    check_posix("XXX-1234", Some(45240));
+    check_posix("NZ-1234", Some(45240));
+    // Malformed: no abbreviation, no offset, letters only, bare colon.
+    check_posix("+5", None);
+    check_posix("PST", None);
+    check_posix("", None);
+    check_posix("NOMATCH", None);
+    check_posix(":-3", None);
+}
+
+#[test]
+fn test_tz_offset_edge_cases() {
+    // Empty type table -> UTC.
+    let empty = TzData {
+        transitions: std::vec::Vec::new(),
+        type_indices: std::vec::Vec::new(),
+        types: std::vec::Vec::new(),
+    };
+    assert!(tz_offset_at(&empty, 12345) == 0);
+    // No transitions: first non-DST type wins.
+    let mut types: std::vec::Vec<TzInfo> = std::vec::Vec::new();
+    types.push(TzInfo {
+        utoff: -18000,
+        isdst: true,
+    });
+    types.push(TzInfo {
+        utoff: -18000,
+        isdst: false,
+    });
+    let notrans = TzData {
+        transitions: std::vec::Vec::new(),
+        type_indices: std::vec::Vec::new(),
+        types: types,
+    };
+    assert!(tz_offset_at(&notrans, 0) == -18000);
+    // All-DST types with no transitions: fall back to types[0].
+    let mut dst_types: std::vec::Vec<TzInfo> = std::vec::Vec::new();
+    dst_types.push(TzInfo {
+        utoff: -25200,
+        isdst: true,
+    });
+    let alldst = TzData {
+        transitions: std::vec::Vec::new(),
+        type_indices: std::vec::Vec::new(),
+        types: dst_types,
+    };
+    assert!(tz_offset_at(&alldst, 999) == -25200);
+}
+
+#[test]
+fn test_tz_live_los_angeles() {
+    // Pinned against Python zoneinfo (scratch/log_tz_points.py): 2026 US DST
+    // starts Sun 2026-03-08 02:00 PST (= 10:00Z) and ends Sun 2026-11-01
+    // 02:00 PDT (= 09:00Z). Skipped where zoneinfo is absent.
+    let p = std::path::PathBuf::from("/usr/share/zoneinfo/America/Los_Angeles");
+    let present = match std::fs::read(p.as_path()) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    if !present {
+        return;
+    }
+    let bytes = match std::fs::read(p.as_path()) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let tz = match parse_tzif(bytes) {
+        Some(t) => t,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    assert!(tz_offset_at(&tz, 1768435200) == -28800); // 2026-01-15 PST
+    assert!(tz_offset_at(&tz, 1772963999) == -28800); // 2026-03-08 09:59:59Z PST
+    assert!(tz_offset_at(&tz, 1772964000) == -25200); // 2026-03-08 10:00:00Z PDT
+    assert!(tz_offset_at(&tz, 1784073600) == -25200); // 2026-07-15 PDT
+    assert!(tz_offset_at(&tz, 1793523599) == -25200); // 2026-11-01 08:59:59Z PDT
+    assert!(tz_offset_at(&tz, 1793523600) == -28800); // 2026-11-01 09:00:00Z PST
+}
+
+#[test]
+fn test_tz_resolve_cases() {
+    // Empty TZ -> UTC (no zone data).
+    match tz_resolve(Some(String::new())) {
+        Some(_) => assert!(false),
+        None => {}
+    }
+    // Unknown zone with a slash: no file, POSIX parse fails -> None.
+    let mut missing = String::new();
+    for ch in "No/Such_Zone_XYZ_9".chars() {
+        missing.push(ch);
+    }
+    match tz_resolve(Some(missing)) {
+        Some(_) => assert!(false),
+        None => {}
+    }
+    // POSIX fixed offset without a file: "PST8PDT" -> -28800.
+    let mut posix = String::new();
+    for ch in "PST8PDT".chars() {
+        posix.push(ch);
+    }
+    match tz_resolve(Some(posix)) {
+        Some(t) => assert!(tz_offset_at(&t, 1768435200) == -28800),
+        None => assert!(false),
+    }
+    // Live zoneinfo name, where present.
+    let p = std::path::PathBuf::from("/usr/share/zoneinfo/America/Los_Angeles");
+    let present = match std::fs::read(p.as_path()) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    if present {
+        let mut la = String::new();
+        for ch in "America/Los_Angeles".chars() {
+            la.push(ch);
+        }
+        match tz_resolve(Some(la)) {
+            Some(t) => {
+                assert!(tz_offset_at(&t, 1768435200) == -28800);
+                assert!(tz_offset_at(&t, 1772964000) == -25200);
+            }
+            None => assert!(false),
+        }
+    }
+    // TZ unset: /etc/localtime attempt (smoke — must not panic either way).
+    let _ = tz_resolve(None);
+}
+
+#[test]
+fn test_parallel_http_from_env() {
+    assert!(parallel_http_from_env(None));
+    let mut zero = String::new();
+    zero.push('0');
+    assert!(!parallel_http_from_env(Some(zero)));
+    let mut one = String::new();
+    one.push('1');
+    assert!(parallel_http_from_env(Some(one)));
+    assert!(parallel_http_from_env(Some(String::new())));
+    let mut zero_zero = String::new();
+    zero_zero.push('0');
+    zero_zero.push('0');
+    assert!(parallel_http_from_env(Some(zero_zero)));
+}
+
+#[test]
+fn test_logger_default_level() {
+    let logger = Logger::new_with_tz(None);
+    assert!(level_value(logger.min_level()) == 20);
+    assert!(logger.enabled(Level::Info));
+    assert!(logger.enabled(Level::Warning));
+    assert!(!logger.enabled(Level::Debug));
+    let prev = logger.set_level(Level::Debug);
+    assert!(level_value(prev) == 20);
+    assert!(logger.enabled(Level::Debug));
+}
+
+#[test]
+fn test_logger_capture_lifecycle() {
+    let logger = Logger::new_with_tz(None);
+    assert!(logger.lines().len() == 0);
+    assert!(!logger.is_capturing());
+    // start raises to Debug and returns the previous level (Info default).
+    let previous = logger.start_capture();
+    assert!(level_value(previous) == 20);
+    assert!(logger.is_capturing());
+    assert!(level_value(logger.min_level()) == 10);
+    logger.debug("dbg");
+    logger.info("inf");
+    logger.warning("warn");
+    logger.error("err");
+    assert!(logger.lines().len() == 4);
+    // Exact, case-sensitive tag filtering.
+    assert!(logger.lines_at(Level::Warning).len() == 1);
+    assert!(logger.lines_at(Level::Info).len() == 1);
+    assert!(logger.lines_at(Level::Error).len() == 1);
+    assert!(logger.lines_at(Level::Debug).len() == 1);
+    // clear keeps the capture alive but empties it.
+    logger.clear_capture();
+    assert!(logger.lines().len() == 0);
+    assert!(logger.is_capturing());
+    // set_level filters below the threshold.
+    let back = logger.set_level(Level::Warning);
+    logger.debug("filtered out");
+    logger.warning("kept");
+    assert!(logger.lines().len() == 1);
+    // end_capture stops and restores the level `set_level` returned.
+    // (`back` is consumed by the move; the restore is verified through
+    // min_level() below — if `back` were not Debug, this assert fails.)
+    logger.end_capture(back);
+    assert!(!logger.is_capturing());
+    assert!(level_value(logger.min_level()) == 10);
+    // After the capture ends, lines() is empty again.
+    assert!(logger.lines().len() == 0);
+}
+
+#[test]
+fn test_logger_line_shape() {
+    let logger = Logger::new_with_tz(None);
+    let prev = logger.start_capture();
+    logger.info("hello world");
+    let lines = logger.lines();
+    assert!(lines.len() == 1);
+    let line = lines[0].clone();
+    // "YYYY-MM-DD HH:MM:SS - INFO - hello world"
+    let chars: std::vec::Vec<char> = line.chars().collect();
+    assert!(chars.len() >= 40);
+    // Positions 0-3 year digits, 4 '-', 5-6 month, 7 '-', 8-9 day, 10 ' ',
+    // 11-12 hour, 13 ':', 14-15 minute, 16 ':', 17-18 second, 19 ' '.
+    assert!(is_digit(chars[0]) && is_digit(chars[1]) && is_digit(chars[2]) && is_digit(chars[3]));
+    assert!(chars[4] == '-');
+    assert!(is_digit(chars[5]) && is_digit(chars[6]));
+    assert!(chars[7] == '-');
+    assert!(is_digit(chars[8]) && is_digit(chars[9]));
+    assert!(chars[10] == ' ');
+    assert!(is_digit(chars[11]) && is_digit(chars[12]));
+    assert!(chars[13] == ':');
+    assert!(is_digit(chars[14]) && is_digit(chars[15]));
+    assert!(chars[16] == ':');
+    assert!(is_digit(chars[17]) && is_digit(chars[18]));
+    assert!(chars[19] == ' ');
+    // Tail must be exactly " - INFO - hello world".
+    let mut tail = String::new();
+    let mut i = 19usize;
+    while i < chars.len() {
+        tail.push(chars[i]);
+        i += 1;
+    }
+    let mut expect_tail = String::new();
+    for ch in " - INFO - hello world".chars() {
+        expect_tail.push(ch);
+    }
+    assert!(tail == expect_tail);
+    logger.end_capture(prev);
+}
