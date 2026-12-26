@@ -2,14 +2,14 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-25 — AnTT loop-invariant attempt DONE: the index-only cores of
-`starts_with`, `extract_quoted_attr`, `parse` and `contains_ignore_ascii_case` are now
-PROVED in the new `loopprobe` crate (see "Reviewer note (2026-12-25 14:40) — ATTEMPTED").
-Suite re-run green after the change: `bazel test //...` → "Executed 6 out of 6 tests:
-6 tests pass" (policy, media_url, pytext, naming, config, playlist); `bazel build
-//loopprobe` green; `bazel run //probe:probe` → ALL PASS. Earlier the same day: `naming`
-(37/37, incl. 192 generated parity cases), `config` (CountryRule slice, 4/4) and
-`playlist` (M3U parse, 13/13) added and green.
+Last updated: 2026-12-25 — `paths` crate DONE: `emby_path` + `join_posix` ported from
+src/paths.rs, 9/9 tests green (the oracle's own 8 unit tests + all 12 `convert_to_emby_path`
+parity cases replayed). Full suite `bazel test //...` → "Executed 7 out of 7 tests: 7 tests
+pass" (policy, media_url, pytext, naming, config, playlist, paths). Negative control: removing
+`trim_start_slashes` fails 6 tests incl. parity; restored → green. Earlier the same day: the
+AnTT loop-invariant attempt (index-only cores PROVED in `loopprobe`; see "Reviewer note
+(2026-12-25 14:40) — ATTEMPTED"), `naming` (37/37, incl. 192 generated parity cases),
+`config` (CountryRule slice, 4/4) and `playlist` (M3U parse, 13/13).
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -17,7 +17,7 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Six production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Seven production crates are green on Tower: **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
 proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
 tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
@@ -25,7 +25,9 @@ tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
 **`naming`** (the six naming functions from `src/naming.rs` + a hand-rolled regex-engine
 subset, 37 tests including 192 generated parity fixture cases), **`config`** (the
 `CountryRule` + `filtered_by_country` slice of `src/config.rs` the parser needs, 4 tests),
-and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests).
+and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests), and **`paths`**
+(container→Emby path mapping from `src/paths.rs`, 9 tests incl. the 12 `convert_to_emby_path`
+parity cases).
 This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
@@ -67,7 +69,8 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   break, char-boundary-safe so a multi-byte character is never cut), and
   `contains_ignore_ascii_case` (explicit index scan; `&str::windows` has no Rattle equivalent).
   Three `#[test]` unit tests mirror `src/pytext.rs`. Green on Tower (3 passed, 0 failed). The
-  dead `strip_prefix` wrapper is intentionally omitted (nothing in `src/` calls it). No
+  thin `strip_prefix` wrapper (over `str::strip_prefix`) is kept — the `paths` crate uses it
+  for the container-prefix test. No
   `#[total]` in-crate yet — `contains_ignore_ascii_case`'s index-only core is proved in
   `loopprobe` as `bytes_contains` (2026-12-25, see "AnTT proofs required" #4); `py_trim` /
   `py_split_lines` keep the char-boundary scoping.
@@ -112,6 +115,22 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   coverage. Both crates built green on the first Tower build — Rattle's Rust dialect accepted
   impl blocks, match-on-ref, tuple destructuring, `continue` inside a match arm, and
   `is_some()` without changes.
+- **`paths` crate complete and green** (`rattle/paths/`, 2026-12-25): port of `src/paths.rs`
+  — `emby_path` (the oracle's `Config::emby_path` as a free function: the three
+  (container, Emby) mappings tried in order, first plain-string prefix match wins, unset Emby
+  dirs skipped, directory-itself → bare Emby dir, no match → unchanged) + `join_posix`
+  (pathlib-style normalisation: empty/`.` segments dropped, `//` root preserved for live
+  mounts, segment-less base → just the relative). The `&Path` → string step
+  (`to_string_lossy`) stays at the IO boundary; everything works on `&str`. Empty-string Emby
+  dirs never reach `emby_path` (the harness's `codes()` and config's `text()` both filter
+  "" → None); the parity test replays that coercion so all 12 `convert_to_emby_path` fixture
+  cases are reproduced literally, including the `movies_extra` compatibility quirk
+  (`/usr/src/app/movies_extra/x.strm` → `/mnt/media/Movies/_extra/x.strm`). 9 tests green:
+  the oracle's own 8 unit tests + the 12-case parity replay. Negative control: removing
+  `trim_start_slashes` fails 6 tests incl. parity (the 3 that still pass are exactly the
+  trim-independent ones); restored → green. Full suite 7/7. No `#[total]` — the functions
+  build `String`s (naming/media_url scoping); the index-scan technique is proved in
+  `loopprobe`. Committed e218934.
 
 ## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
@@ -134,9 +153,10 @@ Nothing was lost, but `rattle/` had never been committed.
 
 ## Resume note (2026-12-25, latest)
 
-`naming` (fc9ac0a), the `config` slice, and `playlist` are complete and green; the Tower build
-copy is in sync with the local `rattle/` tree (six crates, suite 6/6). Next in order:
-**item 4 — paths (`convert_to_emby_path`, 12 parity cases) and the rest of `config`** (env
+`naming` (fc9ac0a), the `config` slice, and `playlist` are complete and green; since then the
+loopproof attempt landed (`loopprobe`) and **`paths`** is done (e218934, 9/9 incl. the 12
+`convert_to_emby_path` parity cases) — suite 7/7, Tower in sync. Next in order:
+**item 4's remainder — the rest of `config`** (env
 parsing, defaults, validation; the CountryRule slice is already ported). Lessons that carry
 forward: build incrementally and run `bazel test` after each part; keep tool output narrow
 (long outputs get pruned); use one small `#[test]` isolation probe per pattern or feature so a
@@ -281,7 +301,9 @@ avoid regressing the green suite past the note's ~2-hour limit.
    termination / no-OOB proof: `contains_ignore_ascii_case`'s index-only core is now PROVED
    (`loopprobe::bytes_contains`, 2026-12-25); `py_trim`/`py_split_lines` keep the char-boundary
    scoping (see "AnTT proofs required" and the pytext doc comment).
-4. **paths, config** — path joining, env parsing + validation. (media_url is DONE.)
+4. ~~paths~~ — DONE and green (9/9 incl. the 12 `convert_to_emby_path` parity cases,
+   2026-12-25, e218934); see "Done" above. **config (rest)** remains — env parsing, defaults,
+   validation (the CountryRule slice is already ported). (media_url is DONE.)
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
    http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
    (hand-rolled civil-from-days for the timestamp), runner, app/main.
@@ -341,14 +363,19 @@ List unproved items here honestly. IO code is not proved.
   sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
-  naming unit tests: 37/37 pass; config: 4/4; playlist: 13/13 (`bazel test //...` → "Executed
-  6 out of 6 tests: 6 tests pass", re-run this session; see Test commands).
+  naming unit tests: 37/37 pass; config: 4/4; playlist: 13/13; paths: 9/9 (`bazel test //...`
+  → "Executed 7 out of 7 tests: 7 tests pass", re-run this session; see Test commands).
 - naming/config/playlist: TESTED, not proved as whole functions — scoping decisions recorded
   under "AnTT proofs required" above (the oracle pins the behaviour through the 192 generated
   parity cases plus hand-written engine/coverage/regression and parser tests). NOTE: the
   "string/char-class reasoning is out of AnTT's reach" wording was correct for `naming`
   (regex/char-class matching) and `media_url` (char-boundary slicing), but was WRONG for the
   index-only loops — see the loopprobe entry below.
+- **paths: TESTED, not proved** (2026-12-25) — like naming/media_url, `emby_path`/`join_posix`
+  build `String`s, which AnTT does not spec; the only loop (`trim_start_slashes`) is an
+  index-only scan whose technique is proved in `loopprobe`. Behaviour pinned by the oracle's
+  8 unit tests + the 12 parity cases, with a negative control (removing `trim_start_slashes`
+  fails 6 tests incl. parity → restored → green).
 - **loopprobe index-only loop cores: PROVED (2026-12-25).** `chars_start_with`,
   `attr_value_range`, `bytes_contains`, `parse_walk` are `#[total]` with hand-stated
   `loop-<var>` invariants + decreasing measures; the default tactic (Lemmas.Auto) discharges
@@ -378,12 +405,12 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy media_url pytext naming config playlist loopprobe | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar czf - policy media_url pytext naming config playlist paths loopprobe | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 6 out of 6 tests: 6 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 4, playlist 13).
+  → "Executed 7 out of 7 tests: 7 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  config 4, playlist 13, paths 9).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
