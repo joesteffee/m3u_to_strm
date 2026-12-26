@@ -13,6 +13,7 @@ rattle_library(
         "//pytext",
         "//naming",
         "//config",
+        "//loopprobe",
     ],
 )
 

@@ -22,24 +22,26 @@
 //! oracle's `#[derive(...)]` clauses are dropped too — Rattle derives are
 //! unverified here — and the tests compare fields instead of whole structs.
 //!
-//! Proof scoping (updated 2026-12-25 after the AnTT loop-invariant attempt):
-//! `parse` is the BRIEF's "the parser" for the termination /
-//! no-out-of-bounds obligation. The index-only loops are now PROVED in the
-//! `loopprobe` crate (`chars_start_with`, `attr_value_range`, `parse_walk`,
-//! `bytes_contains` — each `#[total]` with `loop-<var>` invariants and
-//! decreasing measures in `loopprobe/proofs/Invariants.antt`, default tactic,
-//! each negative-controlled by breaking its measure). What remains unproved in
-//! this crate is the `String`/`Vec` building around those cores (needle
-//! construction, capture output, playlist assembly), which AnTT does not spec.
-//! Termination and no-OOB for the full functions hold by construction:
-//! `index` strictly increases each iteration and is bounded by
-//! `lines.len()`, and every access is guarded by the loop condition or an
-//! explicit bounds check. Behaviour is pinned by the 13 unit tests below
-//! (ports of all nine oracle tests plus direct coverage of the
-//! hand-rolled attribute extractor).
+//! Proof scoping (updated 2026-12-25, reviewer note 18:40): production now
+//! CALLS the proved index-only cores, so the proofs cover shipped code. Three
+//! cores ship and are proved `#[total]` in the `loopprobe` crate (`loop-<var>`
+//! invariants + decreasing measures in `loopprobe/proofs/Invariants.antt`,
+//! default tactic, each negative-controlled by breaking its measure):
+//! `starts_with` -> `loopprobe::chars_start_with`, `extract_quoted_attr` ->
+//! `loopprobe::attr_value_range`, and `pytext::contains_ignore_ascii_case` ->
+//! `loopprobe::bytes_contains`. `parse_walk` is MODEL ONLY: it proves the
+//! index-walk skeleton in isolation, but the real `parse` loop is not
+//! `#[total]` and is NOT proved by AnTT. Termination / no-OOB for `parse` hold
+//! by construction — `index` strictly increases and is bounded by
+//! `lines.len()`, every read is guarded — and are pinned by the 13 unit tests
+//! below. Do not describe `parse` as proved. The `String`/`Vec` building around
+//! the cores (needle construction, capture output, playlist assembly) is
+//! likewise not spec'd by AnTT.
 
 use config::filtered_by_country;
 use config::CountryRule;
+use loopprobe::attr_value_range;
+use loopprobe::chars_start_with;
 use pytext::contains_ignore_ascii_case;
 use pytext::py_split_lines;
 use pytext::py_trim;
@@ -66,23 +68,14 @@ impl Playlist {
     }
 }
 
-/// Character-wise `line.starts_with(prefix)` — hand-rolled so the crate does
-/// not depend on an unverified std method.
+/// Character-wise `line.starts_with(prefix)`. The index scan delegates to the
+/// proved core `loopprobe::chars_start_with` (handoff/STATUS.md reviewer note:
+/// production must call the proved cores so the proofs cover shipped code);
+/// the `&str` -> `Vec<char>` conversion stays here, outside the core.
 fn starts_with(line: &str, prefix: &str) -> bool {
     let lc: std::vec::Vec<char> = line.chars().collect();
     let pc: std::vec::Vec<char> = prefix.chars().collect();
-    if pc.len() > lc.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    let mut ok = true;
-    while i < pc.len() && ok {
-        if lc[i] != pc[i] {
-            ok = false;
-        }
-        i += 1;
-    }
-    ok
+    chars_start_with(lc, pc)
 }
 
 /// The captured value of `key="..."`, reproducing the regex crate's
@@ -106,36 +99,23 @@ fn extract_quoted_attr(line: &str, key: &str) -> Option<String> {
     }
     needle.push('=');
     needle.push('"');
-    let n = needle.len();
-    let mut start = 0usize;
-    while start + n <= cs.len() {
-        let mut j = 0usize;
-        let mut matched = true;
-        while j < n && matched {
-            if cs[start + j] != needle[j] {
-                matched = false;
+    // The three search loops (start / j / k) are the proved core
+    // `loopprobe::attr_value_range`, which returns the capture's [start, end)
+    // char range. `cs` is cloned in so the capture can still be read out of it
+    // afterwards (the core takes its inputs by value); the String building is
+    // the unspecced part that stays outside the proved core.
+    match attr_value_range(cs.clone(), needle) {
+        None => None,
+        Some((s, e)) => {
+            let mut out = String::new();
+            let mut m = s;
+            while m < e {
+                out.push(cs[m]);
+                m += 1;
             }
-            j += 1;
+            Some(out)
         }
-        if matched {
-            let mut k = start + n;
-            while k < cs.len() && cs[k] != '"' {
-                k += 1;
-            }
-            if k > start + n && k < cs.len() {
-                // non-empty capture, closing quote present
-                let mut out = String::new();
-                let mut m = start + n;
-                while m < k {
-                    out.push(cs[m]);
-                    m += 1;
-                }
-                return Some(out);
-            }
-        }
-        start += 1;
     }
-    None
 }
 
 pub fn parse(playlist_text: &str, rule: &CountryRule) -> Playlist {

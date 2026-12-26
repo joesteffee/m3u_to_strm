@@ -113,10 +113,13 @@ pub fn bytes_contains(hay: std::vec::Vec<u8>, needle: std::vec::Vec<u8>) -> bool
     false
 }
 
-/// Index-walk skeleton of the `playlist::parse` line loop. `parse` itself is not
-/// `#[total]` — its body builds `String`/`Vec` and calls unspecced helpers — but
-/// its termination and no-out-of-bounds obligations are pure index arithmetic,
-/// which is what this models.
+/// Index-walk skeleton of the `playlist::parse` line loop. MODEL ONLY — this
+/// proves the index-walk arithmetic in isolation; it is NOT a proof of the real
+/// `parse` loop, which is not `#[total]` (its body builds `String`/`Vec` and
+/// calls unspecced helpers) and is not proved by AnTT. `parse`'s termination /
+/// no-OOB hold by construction (monotonic `index`, guarded reads) and are pinned
+/// by the playlist crate's tests. See handoff/STATUS.md reviewer note
+/// (2026-12-25 18:40) item 2.
 ///
 /// `lines` stands in for the `Vec<&str>` of input lines: each element is the
 /// per-line "#EXTINF?" decision (a `bool`), because for termination and bounds

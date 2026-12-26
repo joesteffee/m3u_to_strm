@@ -32,6 +32,8 @@
 //! Correctness of all three is pinned by the unit tests, which are the Rust
 //! oracle's own tests from src/pytext.rs.
 
+use loopprobe::bytes_contains;
+
 /// Is `c` stripped by Python's `str.strip()`?
 ///
 /// Python strips Unicode whitespace plus the four information separators
@@ -140,34 +142,17 @@ fn ascii_case_eq(a: u8, b: u8) -> bool {
 
 /// Does `hay` contain `needle`, ignoring ASCII case?
 ///
-/// An explicit index scan: Rust's `str::windows` has no Rattle equivalent, and
-/// this keeps every index in bounds by construction. The outer loop only runs
-/// while a full `needle` fits in what is left, and the inner loop only reads
-/// `needle`'s own bytes. An empty needle is contained in everything.
+/// The index scan is the proved core `loopprobe::bytes_contains` (handoff/
+/// STATUS.md reviewer note: production must call the proved cores so the
+/// proofs cover shipped code). The outer loop only runs while a full `needle`
+/// fits in what is left, and the inner loop only reads `needle`'s own bytes,
+/// so termination and no-out-of-bounds are discharged there. An empty needle
+/// is contained in everything. The `&str` -> `as_bytes()` -> `Vec<u8>`
+/// conversion stays here, outside the core.
 pub fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
-    let h = hay.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() == 0 || h.len() < n.len() {
-        return n.len() == 0;
-    }
-    let mut i = 0usize;
-    while i + n.len() <= h.len() {
-        let mut j = 0usize;
-        let mut matched = true;
-        while j < n.len() && matched {
-            let a = h[i + j];
-            let b = n[j];
-            if a != b && !ascii_case_eq(a, b) {
-                matched = false;
-            }
-            j += 1;
-        }
-        if matched {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    let h: std::vec::Vec<u8> = hay.as_bytes().to_vec();
+    let n: std::vec::Vec<u8> = needle.as_bytes().to_vec();
+    bytes_contains(h, n)
 }
 
 /// Strip a leading prefix, as the Emby path mapping uses (`str`'s

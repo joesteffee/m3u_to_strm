@@ -6,7 +6,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # in src/pytext.rs.
 rattle_library(
     name = "pytext",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@rattle//library/std",
+        "//loopprobe",
+    ],
 )
 
 rattle_test(
