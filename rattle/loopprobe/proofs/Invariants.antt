@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.loopprobe.crate.given use chars_start_with-given, attr_value_range-given, bytes_contains-given, parse_walk-given
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.List use length
+
+-- The loop is named after its variable `i` (REFERENCE.md "A loop").
+-- Invariant: `i` stays within both vector lengths, which is what makes the
+-- `lc[i]` / `pc[i]` accesses in bounds and keeps the measure decreasing.
+-- Measure: the rest of `pc` — one less each iteration.
+abbrev pub chars_start_with {𝓁} : chars_start_with-given {𝓁, _}
+chars_start_with = record {
+  loop-i = λ now. now.i ≤ length now.pc × now.i ≤ length now.lc;
+  loop-i-measure = λ now. length now.pc - now.i;
+}
+
+-- Three nested index-only loops; each is named after its variable.
+-- The `start` loop's bound is `length cs + 1`, not `length cs`: with an empty
+-- needle the guard `start + n <= cs.len()` still lets the last iteration push
+-- `start` to `cs.len() + 1`. In-bounds access at `cs[start + j]` comes from the
+-- loop guard (`j < n` and `start + n <= cs.len()`), not from this invariant.
+abbrev pub attr_value_range {𝓁} : attr_value_range-given {𝓁, _}
+attr_value_range = record {
+  loop-start = λ now. now.start ≤ length now.cs + 1;
+  loop-start-measure = λ now. length now.cs + 1 - now.start;
+  loop-j = λ now. now.j ≤ length now.needle;
+  loop-j-measure = λ now. length now.needle - now.j;
+  loop-k = λ now. now.k ≤ length now.cs;
+  loop-k-measure = λ now. length now.cs - now.k;
+}
+
+-- `bytes_contains` is the same nested shape as `attr_value_range` (outer `i`
+-- scan guarded by `i + needle.len() <= hay.len()`, inner `j` match guarded by
+-- `j < needle.len()`), so the same invariant/measure pair discharges it. The
+-- in-bounds `hay[i + j]` follows from the outer guard plus `j < needle.len()`.
+abbrev pub bytes_contains {𝓁} : bytes_contains-given {𝓁, _}
+bytes_contains = record {
+  loop-i = λ now. now.i ≤ length now.hay + 1;
+  loop-i-measure = λ now. length now.hay + 1 - now.i;
+  loop-j = λ now. now.j ≤ length now.needle;
+  loop-j-measure = λ now. length now.needle - now.j;
+}
+
+-- `parse_walk` models the `parse` line loop's index arithmetic. The guard is
+-- `index < lines.len()`; the EXTINF branch steps `index` by 2, the other by 1,
+-- so `index` can reach `len + 1` at the loop head. Invariant `index ≤ len + 1`
+-- is preserved (worst case: enter at `len - 1`, take branch, land on `len + 1`)
+-- and makes the measure `len + 1 - index` strictly decrease. Both `lines[index]`
+-- reads are guarded (`index < lines.len()`), so they are in bounds regardless.
+abbrev pub parse_walk {𝓁} : parse_walk-given {𝓁, _}
+parse_walk = record {
+  loop-index = λ now. now.index ≤ length now.lines + 1;
+  loop-index-measure = λ now. length now.lines + 1 - now.index;
+}

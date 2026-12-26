@@ -22,10 +22,16 @@
 //! oracle's `#[derive(...)]` clauses are dropped too — Rattle derives are
 //! unverified here — and the tests compare fields instead of whole structs.
 //!
-//! Proof scoping (same convention as `media_url`/`naming`): `parse` is the
-//! BRIEF's "the parser" for the termination / no-out-of-bounds obligation.
-//! No `#[total]` is attached — the body is string/`Vec<char>` reasoning the
-//! AnTT tactics cannot reach. Termination and no-OOB hold by construction:
+//! Proof scoping (updated 2026-12-25 after the AnTT loop-invariant attempt):
+//! `parse` is the BRIEF's "the parser" for the termination /
+//! no-out-of-bounds obligation. The index-only loops are now PROVED in the
+//! `loopprobe` crate (`chars_start_with`, `attr_value_range`, `parse_walk`,
+//! `bytes_contains` — each `#[total]` with `loop-<var>` invariants and
+//! decreasing measures in `loopprobe/proofs/Invariants.antt`, default tactic,
+//! each negative-controlled by breaking its measure). What remains unproved in
+//! this crate is the `String`/`Vec` building around those cores (needle
+//! construction, capture output, playlist assembly), which AnTT does not spec.
+//! Termination and no-OOB for the full functions hold by construction:
 //! `index` strictly increases each iteration and is bounded by
 //! `lines.len()`, and every access is guarded by the loop condition or an
 //! explicit bounds check. Behaviour is pinned by the 13 unit tests below

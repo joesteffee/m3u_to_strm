@@ -1,0 +1,147 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Loop-proof probe: the index-only core of `playlist::starts_with` as a
+//! `#[total]` function. The real `starts_with` converts `&str` to
+//! `Vec<char>` first (unspec'd std calls), so the proved core takes the
+//! vectors directly — the reviewer's "move index-only helpers that take
+//! slices into their own functions" route.
+//!
+//! The loop shape is the playlist crate's: bound `i` by a vector length,
+//! index both vectors at `i`, fold a bool. Restructured without the early
+//! `return` (the real code's `if pc.len() > lc.len() { return false; }`
+//! becomes the `ok` seed below — same result, one exit).
+//!
+//! Obligations under test:
+//! * termination — measure `length pc - i` must decrease;
+//! * no out-of-bounds at `lc[i]` and `pc[i]` — the loop condition must
+//!   carry `i < length lc` through the invariant;
+//! * no overflow at `i + 1`.
+
+/// Does `lc` begin with `pc`? Index-only core of `playlist::starts_with`.
+#[total]
+pub fn chars_start_with(lc: std::vec::Vec<char>, pc: std::vec::Vec<char>) -> bool {
+    let mut ok = pc.len() <= lc.len();
+    let mut i = 0usize;
+    while i < pc.len() && i < lc.len() && ok {
+        if lc[i] != pc[i] {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok && pc.len() <= lc.len()
+}
+
+/// Index-only search core of `playlist::extract_quoted_attr`: the leftmost
+/// `needle` occurrence in `cs` that is followed by a non-empty, quote-terminated
+/// capture. Returns the capture's `[start, end)` char range, or `None`.
+///
+/// The real function builds the needle from `key` and a `String` for the output;
+/// both are Vec/String building the AnTT tactics don't spec, so they stay outside
+/// this proved core. The three search loops (`start`, `j`, `k`) are index-only and
+/// are what the no-out-of-bounds + termination obligations actually cover.
+#[total]
+pub fn attr_value_range(cs: std::vec::Vec<char>, needle: std::vec::Vec<char>) -> Option<(usize, usize)> {
+    let n = needle.len();
+    let mut start = 0usize;
+    while start + n <= cs.len() {
+        let mut j = 0usize;
+        let mut matched = true;
+        while j < n && matched {
+            if cs[start + j] != needle[j] {
+                matched = false;
+            }
+            j += 1;
+        }
+        if matched {
+            let mut k = start + n;
+            while k < cs.len() && cs[k] != '"' {
+                k += 1;
+            }
+            if k > start + n && k < cs.len() {
+                return Some((start + n, k));
+            }
+        }
+        start += 1;
+    }
+    None
+}
+
+/// Fold one ASCII byte to lower case; every other byte passes through.
+/// Total because the `+ 32` only runs for `b` in 65..=90, so no u8 overflow.
+#[total]
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// ASCII-case-insensitive equality of two bytes.
+#[total]
+pub fn byte_case_eq(a: u8, b: u8) -> bool {
+    ascii_lower(a) == ascii_lower(b)
+}
+
+/// Index-only core of `pytext::contains_ignore_ascii_case`: the byte scan over
+/// two byte vectors. The real function takes `&str` and calls `as_bytes()`;
+/// that conversion stays outside this proved core, exactly as the `&str` ->
+/// `Vec<char>` conversion stays outside `chars_start_with`.
+#[total]
+pub fn bytes_contains(hay: std::vec::Vec<u8>, needle: std::vec::Vec<u8>) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return needle.len() == 0;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        let mut j = 0usize;
+        let mut matched = true;
+        while j < needle.len() && matched {
+            let a = hay[i + j];
+            let b = needle[j];
+            if a != b && !byte_case_eq(a, b) {
+                matched = false;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Index-walk skeleton of the `playlist::parse` line loop. `parse` itself is not
+/// `#[total]` — its body builds `String`/`Vec` and calls unspecced helpers — but
+/// its termination and no-out-of-bounds obligations are pure index arithmetic,
+/// which is what this models.
+///
+/// `lines` stands in for the `Vec<&str>` of input lines: each element is the
+/// per-line "#EXTINF?" decision (a `bool`), because for termination and bounds
+/// the only thing the loop does with a line's *content* is that boolean. The
+/// structure mirrors `parse` exactly:
+///   - access A, `lines[index]`, guarded by the loop condition `index < len`;
+///   - the EXTINF branch steps `index` by 2 (with a second guarded read), the
+///     other branch by 1 — `parse`'s `continue` restructured to `if/else`, the
+///     same way `starts_with`'s early return became an `ok` seed;
+///   - the second read is guarded by `index < lines.len()`, as in `parse`.
+/// Returns the final `index`.
+#[total]
+pub fn parse_walk(lines: std::vec::Vec<bool>) -> usize {
+    let mut index = 0usize;
+    while index < lines.len() {
+        let take = lines[index];
+        if take {
+            index += 1;
+            if index < lines.len() {
+                let _url = lines[index];
+            }
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    index
+}

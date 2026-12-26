@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Loop-proof probe (handoff/STATUS.md reviewer note, 2026-12-25): the smallest
+# `while i < v.len()` loop from the playlist crate, as a `#[total]` function,
+# to settle whether AnTT can discharge the termination and no-out-of-bounds
+# goals with a loop invariant and a decreasing measure. If this proves, the
+# pattern moves into playlist/pytext; if not, STATUS.md records the attempt.
+rattle_library(
+    name = "loopprobe",
+    deps = ["@rattle//library/std"],
+)

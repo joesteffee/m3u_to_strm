@@ -16,11 +16,21 @@
 //! lands on a character boundary.
 //!
 //! This is one of the BRIEF's required proof targets (proof #4: the text scan
-//! must terminate and never index out of bounds). The char-boundary slicing
-//! needs the same reasoning the tactics cannot reach for `media_url`, so the
-//! crate carries no `#[total]` yet and is listed as unproved in STATUS.md;
-//! correctness is pinned by the unit tests, which are the Rust oracle's own
-//! tests from src/pytext.rs.
+//! must terminate and never index out of bounds). Split by what the scan needs:
+//!
+//! - `contains_ignore_ascii_case` is an index-only scan (`while i + n.len() <=
+//!   h.len()` / `while j < n.len()`), so its termination and no-out-of-bounds
+//!   obligations are pure index arithmetic. Its core is PROVED in the
+//!   `loopprobe` crate as `bytes_contains` (`#[total]`, `loop-i`/`loop-j`
+//!   invariants + decreasing measures, default tactic, negative-controlled). The
+//!   `&str` -> `as_bytes()` conversion stays outside the proved core.
+//! - `py_trim` / `py_split_lines` walk by `char` and slice at char boundaries,
+//!   which needs the char-boundary reasoning the tactics cannot reach (the
+//!   `media_url` precedent), so they carry no `#[total]` and are listed as
+//!   unproved in STATUS.md.
+//!
+//! Correctness of all three is pinned by the unit tests, which are the Rust
+//! oracle's own tests from src/pytext.rs.
 
 /// Is `c` stripped by Python's `str.strip()`?
 ///
