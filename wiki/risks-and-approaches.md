@@ -2,21 +2,30 @@
 
 Each BRIEF risk gets a decision here. Probes update this file; STATUS.md tracks proved vs open.
 
-## Risk 1: Directory listing — RESOLVED (pending probe build)
+## Risk 1: Directory listing — RESOLVED (signature confirmed 2026-12-25)
 
-BRIEF feared Rattle std might lack `read_dir`. Verified by grep on Tower
-(`/mnt/cache/rattle/src/rattle/library`):
+BRIEF feared Rattle std might lack `read_dir`. It has one, verified on Tower
+(`/mnt/cache/rattle/src/rattle/library/std/src/`):
 
-- `std/src/fs.rt:37`: `pub use directory::{DirEntry, ReadDir, read_dir};`
-- Full implementation in `third_party/rust/std/src/fs/ddirectory.rt`:
-  `read_dir`, `ReadDir` (iterator over entries), `DirEntry` with `file_name`, `path`,
-  `metadata`, `file_type`.
+- `fs.rt:37`: `pub use directory::{DirEntry, ReadDir, read_dir};`
+- `fs/directory.rt:40`: `pub fn read_dir<P: AsPath + Drop>(path: P) -> io::Result<ReadDir>`
+  (`#[partial] #[never_panics] #[unconfined]`); `ReadDir` is an
+  `Iterator<Item = io::Result<DirEntry>>` over a fixed 4096-byte `getdents64` buffer —
+  lazy, so 225k-entry directories are fine; `.`/`..` are filtered (`is_dots`); a
+  vanished directory (ENOENT) ends the listing cleanly.
+- `DirEntry`: `file_name() -> OsString`, `path() -> PathBuf`, `metadata()`, `file_type()`,
+  `DirEntryExt::ino() -> u64`.
+- Contract-backed route for claimed code: `fs/logged.rt:161`
+  `Logged::read_entries(&mut [u8]) -> io::Result<usize>` (fills raw entries; `Names`
+  parses them) with `specs.fs.*` requires/ensures — the directory.rt doc says programs
+  with claims use `Logged::read_entries`.
 - Raw fallback exists too: `getdents`/`getdents64` in `std/src/os/linux.rt`.
 
-Approach: use `std::fs::read_dir` in the fsx crate (dialect(Rust), IO unproved per BRIEF).
+Approach: use `std::fs::read_dir` in the fsx crate (IO unproved per BRIEF's IO-boundary
+pattern); `Logged::read_entries` is the option if AnTT claims over listing are ever needed.
 No FFI needed — which also avoids the "verified FFI takes contracts as axioms" trap.
-Probe: small program in the scaffolded workspace that lists a directory, stat's entries,
-creates/renames/removes files; build it in `rattle-build` before porting fsx.
+Probe: `//probe:probe` lists/stat's/creates/renames/removes and ran "ALL PASS"; it also
+compiles inside `bazel test //...` (57 targets analyzed, build completed).
 
 ## Risk 2: TLS / https — RESOLVED by rejection (BRIEF-sanctioned fallback)
 
@@ -105,8 +114,11 @@ thin (arg parsing → config → runner call). Mock server for e2e: sibling's
 
 ## Open questions (update as probes land)
 
-1. Does `read_dir` iterate lazily and support 225k-entry directories without
-   pathological memory use? (Probe with a generated large directory.)
+1. ~~Does `read_dir` iterate lazily and support 225k-entry directories without
+   pathological memory use?~~ ANSWERED (2026-12-25, read off `fs/directory.rt`): lazy
+   `Iterator` over a fixed 4096-byte `getdents64` buffer — no whole-listing allocation;
+   `.`/`..` filtered; ENOENT mid-listing ends the listing cleanly. (A generated
+   large-directory probe run is still worth doing at pipeline-test time.)
 2. Exact fs API surface in Rattle std: `rename`, `remove_file`, `remove_dir_all`,
    `create_dir_all`, `File::create/write_all/sync_all`, `metadata`, `symlink`? (grep fs.rt)
 3. `Path`/`PathBuf` API: `join`, `parent`, `file_name`, `extension`, `set_extension`?

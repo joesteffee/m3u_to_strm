@@ -89,11 +89,14 @@ Port layering (per BRIEF: "IO code is unproved"):
 
 ## Standard library facts
 
-- `std::fs` HAS directory listing (verified by grep on Tower, `library/std/src/fs.rt:37`):
-  `pub use directory::{DirEntry, ReadDir, read_dir};` with a full implementation in
-  `library/third_party/rust/std/src/fs/directory.rt` (`read_dir`, `ReadDir`, `DirEntry`,
-  `file_name`, `path`, `metadata`, `file_type`), plus raw `getdents`/`getdents64` FFI in
-  `library/std/src/os/linux.rt`. → Risk 1 (BRIEF) looks resolved; confirm with a probe build.
+- `std::fs` HAS directory listing (verified on Tower, `library/std/src/fs.rt:37`):
+  `pub use directory::{DirEntry, ReadDir, read_dir};` with the implementation in
+  `library/std/src/fs/directory.rt` — `read_dir<P: AsPath + Drop>(path) -> io::Result<ReadDir>`,
+  `ReadDir: Iterator<Item = io::Result<DirEntry>>` (lazy, 4096-byte getdents64 buffer),
+  `DirEntry::{file_name, path, metadata, file_type}` + `DirEntryExt::ino`; contract-backed
+  `Logged::read_entries` in `fs/logged.rt:161` for code with claims; raw `getdents`/
+  `getdents64` FFI in `library/std/src/os/linux.rt`. → Risk 1 (BRIEF) RESOLVED; probe
+  built and ran "ALL PASS".
 - `os::linux`: only some system calls; no `mmap`, no `io_uring`. Has `getrandom`
   (sibling used `linux::getrandom(&mut [u8; 8], 0)` for entropy).
 - No process starting; `static mut`, `union`, `repr(packed)`, `repr(C)` enums, `asm!`,

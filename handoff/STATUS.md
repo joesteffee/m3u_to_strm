@@ -2,14 +2,16 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-25 — `paths` crate DONE: `emby_path` + `join_posix` ported from
-src/paths.rs, 9/9 tests green (the oracle's own 8 unit tests + all 12 `convert_to_emby_path`
-parity cases replayed). Full suite `bazel test //...` → "Executed 7 out of 7 tests: 7 tests
-pass" (policy, media_url, pytext, naming, config, playlist, paths). Negative control: removing
-`trim_start_slashes` fails 6 tests incl. parity; restored → green. Earlier the same day: the
-AnTT loop-invariant attempt (index-only cores PROVED in `loopprobe`; see "Reviewer note
-(2026-12-25 14:40) — ATTEMPTED"), `naming` (37/37, incl. 192 generated parity cases),
-`config` (CountryRule slice, 4/4) and `playlist` (M3U parse, 13/13).
+Last updated: 2026-12-25 (late) — reviewer note (2026-12-25 18:40) CLOSED: production now
+calls the proved cores (`playlist::starts_with` → `loopprobe::chars_start_with`,
+`extract_quoted_attr` → `attr_value_range`, `pytext::contains_ignore_ascii_case` →
+`bytes_contains`; playlist/pytext depend on the shared `//loopprobe` crate), `parse_walk`
+relabeled MODEL ONLY (not proved for `parse`), and the full suite rerun uncached on Tower →
+"Executed 7 out of 7 tests: 7 tests pass" (EXIT=0). Also landed: `config` full port (46aa5db,
+13/13) and `paths` (e218934, 9/9 incl. the 12 `convert_to_emby_path` parity cases). Earlier
+the same day: the AnTT loop-invariant attempt (index-only cores PROVED in `loopprobe`; see
+"Reviewer note (2026-12-25 14:40) — ATTEMPTED"), `naming` (37/37, incl. 192 generated parity
+cases), the `config` slice (4/4, later completed to the full port) and `playlist` (13/13).
 
 **Spec change (2026-12-24, from the owner): deduplication was removed from the Rust source,
 now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See BRIEF.md.**
@@ -23,8 +25,9 @@ proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handl
 tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
 `py_split_lines`, `contains_ignore_ascii_case`, three unit tests mirroring `src/pytext.rs`),
 **`naming`** (the six naming functions from `src/naming.rs` + a hand-rolled regex-engine
-subset, 37 tests including 192 generated parity fixture cases), **`config`** (the
-`CountryRule` + `filtered_by_country` slice of `src/config.rs` the parser needs, 4 tests),
+subset, 37 tests including 192 generated parity fixture cases), **`config`** (the full
+`src/config.rs` port — env parsing, defaults, validation, plus the `CountryRule` +
+`filtered_by_country` policy the parser needs, 13 tests),
 and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests), and **`paths`**
 (container→Emby path mapping from `src/paths.rs`, 9 tests incl. the 12 `convert_to_emby_path`
 parity cases).
@@ -131,6 +134,17 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   trim-independent ones); restored → green. Full suite 7/7. No `#[total]` — the functions
   build `String`s (naming/media_url scoping); the index-scan technique is proved in
   `loopprobe`. Committed e218934.
+- **`config` full port complete and green** (`rattle/config/`, 46aa5db, 2026-12-25): completes
+  the slice above into the full `src/config.rs` port — `Config` struct + `default_config`,
+  `config_keys` env table, `build_in(env)` pure seam (`build()`/`env_from_process()` stay the
+  real-process IO boundary, unproved), all env keys/defaults/validation, `CountryRule` +
+  `filtered_by_country` policy, hand-rolled ASCII case (`upper_ascii`) instead of unverified
+  std `to_uppercase`, unsigned fields parsed via `i64` rejecting negatives, country codes
+  deduped into `Vec<String>` (no BTreeSet→Vec conversion proved), error messages with
+  hand-rolled quotes instead of `{:?}`. 13 tests green (the oracle's 8 unit tests as
+  field-comparison ports — Rattle `PartialEq`/`Default` derives unverified here — plus
+  build/parse coverage). Negative control: removing the `parse_text` empty-filter fails
+  exactly `media_url_base` and `playlist_read_timeout`; restored → suite 7/7.
 
 ## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
@@ -154,10 +168,18 @@ Nothing was lost, but `rattle/` had never been committed.
 ## Resume note (2026-12-25, latest)
 
 `naming` (fc9ac0a), the `config` slice, and `playlist` are complete and green; since then the
-loopproof attempt landed (`loopprobe`) and **`paths`** is done (e218934, 9/9 incl. the 12
-`convert_to_emby_path` parity cases) — suite 7/7, Tower in sync. Next in order:
-**item 4's remainder — the rest of `config`** (env
-parsing, defaults, validation; the CountryRule slice is already ported). Lessons that carry
+loopproof attempt landed (`loopprobe`), **`paths`** is done (e218934, 9/9 incl. the 12
+`convert_to_emby_path` parity cases), **`config` full port** is done (46aa5db, 13/13), and the
+reviewer note (2026-12-25 18:40) is CLOSED — production calls the proved cores and `parse_walk`
+is labelled model-only. Suite 7/7 uncached (EXIT=0), Tower in sync. Next in order:
+**item 5 — the IO crates** (fsx, http, emby, strm, log, runner, app/main). BRIEF risk #1
+(`read_dir`) is RESOLVED — signature read off Tower 2026-12-25: `fs/directory.rt:40`
+`pub fn read_dir<P: AsPath + Drop>(path: P) -> io::Result<ReadDir>`; `ReadDir` is an
+`Iterator<Item = io::Result<DirEntry>>` over a 4096-byte `getdents64` buffer (lazy — fine
+for 225k-entry dirs); `DirEntry::{file_name, path, metadata, file_type}` +
+`DirEntryExt::ino`; contract-backed `Logged::read_entries` exists (`fs/logged.rt:161`) if
+AnTT claims over listing are ever needed. `//probe:probe` already uses it and ran
+ALL PASS. See wiki/risks-and-approaches.md. Lessons that carry
 forward: build incrementally and run `bazel test` after each part; keep tool output narrow
 (long outputs get pruned); use one small `#[test]` isolation probe per pattern or feature so a
 panic names the culprit; port the oracle's own unit tests first as the behavioural net. Rattle
@@ -223,7 +245,9 @@ decreasing measures in `loopprobe/proofs/Invariants.antt` (shape copied from
 - `parse_walk(lines: Vec<bool>) -> usize` — a faithful index-walk skeleton of the `parse`
   line loop (same guard `index < lines.len()`, same +1/+2 step, same guarded double read;
   `parse`'s `continue` restructured to `if/else`). Invariant `index ≤ length lines + 1`,
-  measure `length lines + 1 - index`.
+  measure `length lines + 1 - index`. **MODEL ONLY** (relabelled per reviewer note
+  2026-12-25 18:40 item 2): it proves this skeleton in isolation; production does not call
+  it and it is not a proof of the real `parse` loop.
 
 **The exact first failure and its diagnosis (the "attempt on record" the note asked for).**
 The first build of `attr_value_range` failed with:
@@ -273,10 +297,48 @@ index arithmetic and has been corrected in `rattle/playlist/src/lib.rt` and
 **Suite impact:** none. `bazel test //...` re-run after the change → "Executed 6 out of 6
 tests: 6 tests pass"; `loopprobe` is a library with no tests, built green.
 
-**Follow-up (owner's call, not done here):** promote the proved cores into `playlist`/`pytext`
-and rewire the real functions to delegate to them (would put the proofs in the shipping crates
-rather than a scratch crate), or keep `loopprobe` as the record of the attempt. Left as-is to
-avoid regressing the green suite past the note's ~2-hour limit.
+**Follow-up: DONE (2026-12-25 late).** The proved cores are now called by production —
+`playlist`/`pytext` depend on `//loopprobe` and delegate to `chars_start_with`,
+`attr_value_range` and `bytes_contains` (the shared-crate option, so `loopprobe` stays the
+proof record rather than a scratch crate). `parse_walk` is relabelled model-only. See
+"Reviewer note (2026-12-25 18:40) — CLOSED" below.
+
+## Reviewer note (2026-12-25 18:40) — CLOSED (2026-12-25 late)
+
+The loop proofs are good work, but they cover copies in `loopprobe` that production never calls,
+so they guarantee nothing about the shipped code. After the current `config` work, before the
+end-to-end tests:
+1. Make production call the proved cores: `playlist::starts_with` -> `chars_start_with`,
+   `extract_quoted_attr` -> `attr_value_range`, `pytext::contains_ignore_ascii_case` ->
+   `bytes_contains`. Move the cores into the crates that use them, or depend on one shared crate.
+2. `parse_walk` is only a model of the `parse` loop. Either drive the real loop from a proved
+   step function, or list it as "model only, not proved for `parse`".
+3. Rerun all tests. Until this is done, do not describe these production functions as proved.
+
+**Resolutions:**
+
+1. **DONE — production calls the proved cores.** Chose the "depend on one shared crate" option:
+   `playlist` and `pytext` now depend on `//loopprobe` and delegate to it. `playlist::starts_with`
+   collects `Vec<char>` then calls `loopprobe::chars_start_with`; `playlist::extract_quoted_attr`
+   delegates its three search loops to `loopprobe::attr_value_range` (returns the `[start,end)`
+   capture range; only the `String`-building stays in the wrapper); `pytext::contains_ignore_ascii_case`
+   converts to bytes and calls `loopprobe::bytes_contains`. The `&str`→`Vec<char>`/`Vec<u8>`
+   conversions stay in the wrappers, outside the proved cores. `loopprobe` remains the proof record
+   (invariants + measures + negative controls); it is no longer a scratch crate production ignores.
+
+2. **DONE — `parse_walk` relabeled "model only, not proved for `parse`".** Chose the second option
+   (list it), not the first (drive the real loop from a proved step function). Reason: the real
+   `parse` loop builds `String`/`Vec` and calls unspecced helpers, so it cannot be `#[total]`; a
+   loop-free "step function" would only prove trivial index arithmetic (`index+1`/`index+2`) while
+   the shipped `while` loop itself stayed AnTT-unchecked — coverage in name only. `parse`'s
+   termination/no-OOB therefore remain held by construction (monotonic `index`, guarded reads) +
+   the 13 playlist tests, and are NOT described as proved. The relabel is in the `loopprobe`
+   `parse_walk` doc comment and the `playlist` proof-scoping doc comment.
+
+3. **DONE — full suite rerun uncached on Tower** after the rewiring: `bazel test //...
+   --nocache_test_results` → "Executed 7 out of 7 tests: 7 tests pass", EXIT=0 (policy, media_url,
+   pytext, naming, config, playlist, paths). Production functions are described as proved ONLY
+   where production actually calls a proved core; `parse` itself is not.
 
 ## Next (in order)
 
@@ -302,8 +364,9 @@ avoid regressing the green suite past the note's ~2-hour limit.
    (`loopprobe::bytes_contains`, 2026-12-25); `py_trim`/`py_split_lines` keep the char-boundary
    scoping (see "AnTT proofs required" and the pytext doc comment).
 4. ~~paths~~ — DONE and green (9/9 incl. the 12 `convert_to_emby_path` parity cases,
-   2026-12-25, e218934); see "Done" above. **config (rest)** remains — env parsing, defaults,
-   validation (the CountryRule slice is already ported). (media_url is DONE.)
+   2026-12-25, e218934); see "Done" above. ~~config (rest)~~ — DONE and green (full
+   `src/config.rs` port: env parsing, defaults, validation; 13/13, 46aa5db); see "Done" above.
+   (media_url is DONE.)
 5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
    http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
    (hand-rolled civil-from-days for the timestamp), runner, app/main.
@@ -327,22 +390,26 @@ avoid regressing the green suite past the note's ~2-hour limit.
   behaviour, including the `..` passthrough) and this entry records the clause as
   unproved / unachievable without breaking parity.
 - parser + UTF-8 checker terminate, no out-of-bounds indexing → INDEX-ONLY CORES PROVED
-  (2026-12-25, `loopprobe` crate); full functions still scoped honestly. "The parser" is
+  (2026-12-25, `loopprobe` crate) and three of them now CALLED BY PRODUCTION (rewired per
+  reviewer note 2026-12-25 18:40); full functions still scoped honestly. "The parser" is
   `playlist::parse` (src/playlist.rs:47) — ported (`rattle/playlist/`, 13/13 tests). The
   reviewer's 2026-12-25 14:40 note asked us to try loop invariants before writing the parser
   off as "out of reach"; we did (full record + exact first error + four negative controls under
   "Reviewer note (2026-12-25 14:40) — ATTEMPTED"). Result: the **index-only** loops are
-  `#[total]` and PROVED in `rattle/loopprobe/` — `chars_start_with` (starts_with),
-  `attr_value_range` (extract_quoted_attr's three nested loops), `bytes_contains`
-  (contains_ignore_ascii_case), `parse_walk` (parse's line-loop index walk) — each with
-  `loop-<var>` invariants + decreasing measures, discharged by the default tactic, and each
-  negative-controlled (breaking a measure fails the build on its `-smaller` goal). What is
-  still NOT proved is the `String`/`Vec` building around those cores and the `&str`→char/byte
-  conversions (AnTT does not spec them), and `py_trim`/`py_split_lines` still walk by `char`
-  with char-boundary slicing (the `media_url` precedent). So termination/no-OOB for the full
-  functions hold by construction + the proved index arithmetic + the 13 tests; the old "the
-  tactics cannot reach it" wording was wrong for the index arithmetic and is corrected in the
-  playlist/pytext doc comments. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is
+  `#[total]` and PROVED in `rattle/loopprobe/` — `chars_start_with` (called by starts_with),
+  `attr_value_range` (called by extract_quoted_attr's three nested loops), `bytes_contains`
+  (called by contains_ignore_ascii_case) — each with `loop-<var>` invariants + decreasing
+  measures, discharged by the default tactic, and each negative-controlled (breaking a measure
+  fails the build on its `-smaller` goal). `parse_walk` (parse's line-loop index walk) is a
+  MODEL ONLY: it proves the skeleton in isolation, but production does not call it and the real
+  `parse` loop is not `#[total]` (it builds `String`/`Vec` and calls unspecced helpers), so it
+  is not proved — see reviewer note 2026-12-25 18:40 item 2. What is still NOT proved is the
+  `String`/`Vec` building around the cores and the `&str`→char/byte conversions (AnTT does not
+  spec them), and `py_trim`/`py_split_lines` still walk by `char` with char-boundary slicing
+  (the `media_url` precedent). So termination/no-OOB for the full `parse` hold by construction
+  (monotonic `index`, guarded reads) + the proved index arithmetic + the 13 tests; the old
+  "the tactics cannot reach it" wording was wrong for the index arithmetic and is corrected in
+  the playlist/pytext doc comments. "The UTF-8 checker" (`Utf8Stream`, src/http.rs:213-258) is
   still NOT YET — it moves with the http crate (item 5).
 
 Do not weaken a contract, add an axiom, use `proved = False`, or skip a test to get green.
@@ -363,8 +430,9 @@ List unproved items here honestly. IO code is not proved.
   sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
-  naming unit tests: 37/37 pass; config: 4/4; playlist: 13/13; paths: 9/9 (`bazel test //...`
-  → "Executed 7 out of 7 tests: 7 tests pass", re-run this session; see Test commands).
+  naming unit tests: 37/37 pass; config: 13/13; playlist: 13/13; paths: 9/9 (`bazel test //...`
+  → "Executed 7 out of 7 tests: 7 tests pass", rerun uncached after the rewiring; see Test
+  commands).
 - naming/config/playlist: TESTED, not proved as whole functions — scoping decisions recorded
   under "AnTT proofs required" above (the oracle pins the behaviour through the 192 generated
   parity cases plus hand-written engine/coverage/regression and parser tests). NOTE: the
@@ -376,15 +444,19 @@ List unproved items here honestly. IO code is not proved.
   index-only scan whose technique is proved in `loopprobe`. Behaviour pinned by the oracle's
   8 unit tests + the 12 parity cases, with a negative control (removing `trim_start_slashes`
   fails 6 tests incl. parity → restored → green).
-- **loopprobe index-only loop cores: PROVED (2026-12-25).** `chars_start_with`,
-  `attr_value_range`, `bytes_contains`, `parse_walk` are `#[total]` with hand-stated
-  `loop-<var>` invariants + decreasing measures; the default tactic (Lemmas.Auto) discharges
-  every goal (no hand-written `grind_qf` answers), and each measure was negative-controlled
-  (broken measure → build fails on the `-smaller` goal → restored → green). Full record, the
-  exact first-failure error and the `+1`-invariant diagnosis are under "Reviewer note
-  (2026-12-25 14:40) — ATTEMPTED". Still open: the `String`/`Vec` building around the cores,
-  the `&str` conversions, `py_trim`/`py_split_lines` char-boundary slicing, and `Utf8Stream`
-  (pending the http crate).
+- **loopprobe index-only loop cores: PROVED (2026-12-25); three now called by production.**
+  `chars_start_with`, `attr_value_range`, `bytes_contains`, `parse_walk` are `#[total]` with
+  hand-stated `loop-<var>` invariants + decreasing measures; the default tactic (Lemmas.Auto)
+  discharges every goal (no hand-written `grind_qf` answers), and each measure was
+  negative-controlled (broken measure → build fails on the `-smaller` goal → restored → green).
+  Per reviewer note (2026-12-25 18:40), `playlist`/`pytext` now depend on `//loopprobe` and
+  delegate to the first three, so those proofs cover shipped code (the `&str`→char/byte
+  conversions and `String`-building stay in the wrappers, outside the cores). `parse_walk` is
+  MODEL ONLY — not proved for `parse`, not called by production. Full record, the exact
+  first-failure error and the `+1`-invariant diagnosis are under "Reviewer note (2026-12-25
+  14:40) — ATTEMPTED". Still open: the `String`/`Vec` building around the cores, the `&str`
+  conversions, `py_trim`/`py_split_lines` char-boundary slicing, and `Utf8Stream` (pending the
+  http crate).
 - Port-specific proofs (sanitize, parser/UTF-8 termination): sanitize SCOPED HONESTLY (the
   clause is unachievable without breaking parity — `safe_filename("..") == ".."` is pinned by
   parity.json); parser termination/no-OOB now has its index arithmetic PROVED (loopprobe) with
@@ -410,7 +482,7 @@ List unproved items here honestly. IO code is not proved.
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
   → "Executed 7 out of 7 tests: 7 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 4, playlist 13, paths 9).
+  config 13, playlist 13, paths 9).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
