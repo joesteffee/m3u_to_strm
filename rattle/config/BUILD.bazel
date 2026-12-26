@@ -1,14 +1,16 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# Country-code policy for live TV: the minimal slice of src/config.rs the
-# playlist parser needs (CountryRule + filtered_by_country). The rest of the
-# config module (env parsing, defaults, validation, Config::country_rule)
-# lands with the config crate itself in a later increment.
+# Full port of src/config.rs (the Rust oracle, v2.2.0): the CountryRule
+# policy + filtered_by_country predicate the playlist parser consumes, and the
+# Config build (env parsing, defaults, validation, country_rule, emby_enabled).
+# The environment is an explicit Vec<Named> table with a pure build_in seam;
+# build/env_from_process are the IO boundary.
 rattle_library(
     name = "config",
     deps = [
         "@rattle//library/std",
         "//naming",
+        "//pytext",
     ],
 )
 
