@@ -1,0 +1,400 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Container-to-Emby path mapping: ported from `src/paths.rs` (Rust oracle,
+//! v2.2.0), pinned by the `convert_to_emby_path` parity fixture (12 cases).
+//!
+//! The oracle's `Config::emby_path` is a method; this port is a free function
+//! taking the three container dirs and the three (optional) Emby dirs as
+//! explicit arguments, per the naming/media_url convention of keeping crates
+//! free of config dependencies. The `&Path` -> string step in the oracle
+//! (`to_string_lossy`) is a no-op for valid UTF-8 and stays at the IO
+//! boundary; everything here works on `&str`.
+//!
+//! Semantics mirrored exactly:
+//! - the three (container, Emby) mappings are tried in order (movies, series,
+//!   live TV); an unset Emby dir is skipped, and the FIRST container-dir
+//!   prefix match wins;
+//! - the prefix test is a plain string prefix, which is a compatibility
+//!   quirk the fixture pins: `/usr/src/app/movies_extra/x.strm` matches the
+//!   `/usr/src/app/movies` container and maps to
+//!   `/mnt/media/Movies/_extra/x.strm`;
+//! - a path equal to the container dir maps to the bare Emby dir;
+//! - no match returns the input unchanged.
+//!
+//! Empty-string Emby dirs never reach this function: the parity harness's
+//! `codes()` (tests/parity.rs) and config's `text()` both filter "" to None
+//! ("empty means unset"). The parity test below replays that coercion so the
+//! 12 fixture cases are reproduced literally.
+//!
+//! Proof scoping: no `#[total]` here — like naming/media_url, the functions
+//! build `String`s, which AnTT does not spec. The index-only scan technique
+//! that would cover `trim_start_slashes`' loop is proved in the `loopprobe`
+//! crate (see handoff/STATUS.md); behaviour is pinned by the oracle's own
+//! unit tests plus the 12 parity cases.
+
+use pytext::strip_prefix;
+
+/// Strip every leading `/` (the oracle's `trim_start_matches('/')`).
+///
+/// Only ASCII `/` is consumed, so the returned slice always starts at a char
+/// boundary. Index-only scan; the loop technique is proved in `loopprobe`.
+fn trim_start_slashes(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    while start < b.len() && b[start] == b'/' {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Join `base` and `relative` with `/`, normalising like `pathlib.PurePosixPath`
+/// would for the shapes the oracle pins (the oracle's `join_posix_matches_pathlib`
+/// test is the contract):
+///
+/// - empty and `.` segments are dropped, so `/mnt//Live/` and `/./mnt/Live`
+///   both reduce to `/mnt/Live`;
+/// - a `//` (but not `///`) root is preserved, for live-TV mounts like
+///   `//server/share/live`;
+/// - when `base` has no segments at all (`""`, `/`, `//`, `.`), the result is
+///   just `relative`.
+fn join_posix(base: &str, relative: &str) -> String {
+    let bytes = base.as_bytes();
+    // starts_with("//") && !starts_with("///"); bytes[0..2] == "//" is already
+    // known here, so "///" reduces to bytes[2] == '/'.
+    let double_root = bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1] == b'/'
+        && !(bytes.len() >= 3 && bytes[2] == b'/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in base.split('/') {
+        if seg.len() != 0 && seg != "." {
+            segments.push(seg);
+        }
+    }
+    if segments.len() == 0 {
+        return relative.to_string();
+    }
+    let mut head = String::new();
+    if double_root {
+        head.push_str("//");
+    } else if base.starts_with('/') {
+        head.push_str("/");
+    }
+    let mut i = 0usize;
+    while i < segments.len() {
+        if i > 0 {
+            head.push_str("/");
+        }
+        head.push_str(segments[i]);
+        i += 1;
+    }
+    format!("{}/{}", head, relative)
+}
+
+/// Apply one (container, Emby) mapping, if it applies.
+///
+/// `None` means "this mapping does not apply" (Emby dir unset, or the path
+/// does not sit under the container dir); `Some` is the mapped path. Mirrors
+/// the oracle's loop body: unset dir -> skip, no prefix match -> skip, empty
+/// relative -> the bare Emby dir, else `join_posix`.
+fn swap_if_mapped(path: &str, container: &str, emby: Option<&str>) -> Option<String> {
+    match emby {
+        None => None,
+        Some(emby_dir) => match strip_prefix(path, container) {
+            None => None,
+            Some(rest) => {
+                let relative = trim_start_slashes(rest);
+                if relative.len() == 0 {
+                    Some(emby_dir.to_string())
+                } else {
+                    Some(join_posix(emby_dir, relative))
+                }
+            }
+        },
+    }
+}
+
+/// Map a container path to its Emby path (the oracle's `Config::emby_path`).
+///
+/// `movies_dir`/`series_dir`/`livetv_dir` are the container-side directories
+/// (the oracle always uses the defaults `/usr/src/app/{movies,series,livetv}`
+/// — `Config::build` hard-codes them, there is no env override);
+/// `emby_movies`/`emby_series`/`emby_livetv` are the Emby-side targets,
+/// `None` when unset. The first mapping whose container dir is a string
+/// prefix of `path` wins; with no mapping applying, `path` is returned
+/// unchanged.
+pub fn emby_path(
+    path: &str,
+    movies_dir: &str,
+    series_dir: &str,
+    livetv_dir: &str,
+    emby_movies: Option<&str>,
+    emby_series: Option<&str>,
+    emby_livetv: Option<&str>,
+) -> String {
+    match swap_if_mapped(path, movies_dir, emby_movies) {
+        Some(swapped) => swapped,
+        None => match swap_if_mapped(path, series_dir, emby_series) {
+            Some(swapped) => swapped,
+            None => match swap_if_mapped(path, livetv_dir, emby_livetv) {
+                Some(swapped) => swapped,
+                None => path.to_string(),
+            },
+        },
+    }
+}
+
+//
+// Unit tests — `bazel test //paths:paths_test`. The first eight are the Rust
+// oracle's own tests from src/paths.rs (mod tests); the last replays all 12
+// `convert_to_emby_path` cases from tests/fixtures/parity.json. String
+// comparisons use the corpus convention (`!= "…".to_string()` + panic) and
+// plain `panic!` messages, per the playlist crate.
+
+/// The container dirs `Config::build` hard-codes (src/config.rs).
+const DEFAULT_MOVIES_DIR: &str = "/usr/src/app/movies";
+const DEFAULT_SERIES_DIR: &str = "/usr/src/app/series";
+const DEFAULT_LIVETV_DIR: &str = "/usr/src/app/livetv";
+
+/// `emby_path` against the default container dirs — the shape every parity
+/// case and oracle test uses.
+fn emby(
+    path: &str,
+    movies: Option<&str>,
+    series: Option<&str>,
+    livetv: Option<&str>,
+) -> String {
+    emby_path(
+        path,
+        DEFAULT_MOVIES_DIR,
+        DEFAULT_SERIES_DIR,
+        DEFAULT_LIVETV_DIR,
+        movies,
+        series,
+        livetv,
+    )
+}
+
+/// The parity harness's argument coercion (tests/parity.rs `codes`): a
+/// fixture value of `null` or `""` means "not configured" -> `None`. The
+/// library itself takes already-normalised `Option<&str>`; this keeps the
+/// 12-case replay literal (case 7 passes `""`).
+fn arg(value: Option<&str>) -> Option<&str> {
+    match value {
+        None => None,
+        Some(v) => {
+            if v.len() == 0 {
+                None
+            } else {
+                Some(v)
+            }
+        }
+    }
+}
+
+#[test]
+fn movie_paths_are_swapped() {
+    let got = emby(
+        "/usr/src/app/movies/Film (2001)/Film (2001).strm",
+        Some("/mnt/media/movies"),
+        Some("/mnt/media/tv"),
+        None,
+    );
+    if got != "/mnt/media/movies/Film (2001)/Film (2001).strm".to_string() {
+        panic!("the movies mapping should apply");
+    }
+}
+
+#[test]
+fn series_paths_are_swapped() {
+    let got = emby(
+        "/usr/src/app/series/Show (2020)/Season 01/S01E01.strm",
+        Some("/mnt/media/movies"),
+        Some("/mnt/media/tv"),
+        None,
+    );
+    if got != "/mnt/media/tv/Show (2020)/Season 01/S01E01.strm".to_string() {
+        panic!("the series mapping should apply");
+    }
+}
+
+#[test]
+fn unmapped_paths_pass_through() {
+    // The live TV mapping is unset here, so the livetv path passes through.
+    let got = emby("/usr/src/app/livetv/one.strm", Some("/mnt/media/movies"), Some("/mnt/media/tv"), None);
+    if got != "/usr/src/app/livetv/one.strm".to_string() {
+        panic!("an unset mapping must not apply");
+    }
+    let got2 = emby("/somewhere/else.strm", Some("/mnt/media/movies"), Some("/mnt/media/tv"), None);
+    if got2 != "/somewhere/else.strm".to_string() {
+        panic!("a path under no container dir must pass through");
+    }
+}
+
+#[test]
+fn trailing_slash_in_the_emby_dir_is_normalised_away() {
+    let got = emby("/usr/src/app/movies/f.strm", Some("/mnt/media/"), Some("/mnt/media/tv"), None);
+    if got != "/mnt/media/f.strm".to_string() {
+        panic!("a trailing slash in the Emby dir must be normalised");
+    }
+}
+
+#[test]
+fn directory_itself_maps_to_the_bare_emby_dir() {
+    let got = emby("/usr/src/app/movies", Some("/mnt/media/movies"), Some("/mnt/media/tv"), None);
+    if got != "/mnt/media/movies".to_string() {
+        panic!("a path equal to the container dir maps to the bare Emby dir");
+    }
+}
+
+#[test]
+fn relative_emby_dirs_are_joined_not_absolutised() {
+    let got = emby("/usr/src/app/movies/f.strm", Some("movies"), Some("/mnt/media/tv"), None);
+    if got != "movies/f.strm".to_string() {
+        panic!("a relative Emby dir must be joined as given");
+    }
+}
+
+#[test]
+fn live_mounts_keep_the_double_slash_root() {
+    let got = emby(
+        "/usr/src/app/livetv/a.strm",
+        Some("/mnt/media/movies"),
+        Some("/mnt/media/tv"),
+        Some("//server/share/live"),
+    );
+    if got != "//server/share/live/a.strm".to_string() {
+        panic!("a // live mount must keep its double-slash root");
+    }
+}
+
+#[test]
+fn join_posix_matches_pathlib() {
+    // The oracle's own cases (src/paths.rs mod tests).
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("/mnt/media", "a/b.strm", "/mnt/media/a/b.strm"),
+        ("/mnt/media/", "a", "/mnt/media/a"),
+        ("//srv/share", "a", "//srv/share/a"),
+        ("///srv/share", "a", "/srv/share/a"),
+        ("./x", "a", "x/a"),
+        (".", "a/b", "a/b"),
+        ("a//b/", "a", "a/b/a"),
+    ];
+    let mut i = 0usize;
+    while i < cases.len() {
+        let got = join_posix(cases[i].0, cases[i].1);
+        if got != cases[i].2.to_string() {
+            panic!("join_posix normalisation mismatch");
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn parity_convert_to_emby_path() {
+    // All 12 `convert_to_emby_path` cases from tests/fixtures/parity.json,
+    // replayed through the same argument coercion the harness applies.
+    // args = [path, movies_dir, series_dir, livetv_dir]; null/"" -> unset.
+    let cases: Vec<(&str, Option<&str>, Option<&str>, Option<&str>, &str)> = vec![
+        (
+            "/usr/src/app/movies/Blade Runner (1982).strm",
+            Some("/mnt/media/Movies"),
+            Some("/mnt/media/Shows"),
+            Some("/mnt/live"),
+            "/mnt/media/Movies/Blade Runner (1982).strm",
+        ),
+        (
+            "/usr/src/app/series/Breaking Bad (2008)/Season 01/S01E01.strm",
+            Some("/mnt/media/Movies"),
+            Some("/mnt/media/Shows"),
+            Some("/mnt/live"),
+            "/mnt/media/Shows/Breaking Bad (2008)/Season 01/S01E01.strm",
+        ),
+        (
+            "/usr/src/app/livetv/livetv.m3u",
+            Some("/mnt/media/Movies"),
+            Some("/mnt/media/Shows"),
+            Some("/mnt/live"),
+            "/mnt/live/livetv.m3u",
+        ),
+        (
+            "/usr/src/app/movies",
+            Some("/mnt/media/Movies"),
+            Some("/mnt/media/Shows"),
+            Some("/mnt/live"),
+            "/mnt/media/Movies",
+        ),
+        // plain string prefix: movies_extra matches the movies container
+        (
+            "/usr/src/app/movies_extra/x.strm",
+            Some("/mnt/media/Movies"),
+            Some("/mnt/media/Shows"),
+            Some("/mnt/live"),
+            "/mnt/media/Movies/_extra/x.strm",
+        ),
+        (
+            "/usr/src/app/movies/Blade Runner (1982).strm",
+            None,
+            None,
+            None,
+            "/usr/src/app/movies/Blade Runner (1982).strm",
+        ),
+        // "" means unset (the harness's codes() filter)
+        (
+            "/usr/src/app/movies/a/strm.strm",
+            Some(""),
+            Some("/mnt/shows"),
+            None,
+            "/usr/src/app/movies/a/strm.strm",
+        ),
+        (
+            "/usr/src/app/other/x.strm",
+            Some("/mnt/m"),
+            Some("/mnt/s"),
+            Some("/mnt/l"),
+            "/usr/src/app/other/x.strm",
+        ),
+        (
+            "movies/x.strm",
+            Some("/mnt/m"),
+            Some("/mnt/s"),
+            Some("/mnt/l"),
+            "movies/x.strm",
+        ),
+        (
+            "/usr/src/app/movies/Blade Runner (1982).strm",
+            Some("/mnt/m/"),
+            Some("/mnt/s/"),
+            Some("/mnt/l/"),
+            "/mnt/m/Blade Runner (1982).strm",
+        ),
+        (
+            "/mnt/elsewhere/file.strm",
+            Some("/mnt/m"),
+            Some("/mnt/s"),
+            Some("/mnt/l"),
+            "/mnt/elsewhere/file.strm",
+        ),
+        (
+            "/usr/src/app/series/Show/Season 01/S01E01.strm",
+            None,
+            Some("/srv/Shows"),
+            None,
+            "/srv/Shows/Show/Season 01/S01E01.strm",
+        ),
+    ];
+    let mut i = 0usize;
+    while i < cases.len() {
+        let got = emby(
+            cases[i].0,
+            arg(cases[i].1),
+            arg(cases[i].2),
+            arg(cases[i].3),
+        );
+        if got != cases[i].4.to_string() {
+            panic!("convert_to_emby_path parity mismatch");
+        }
+        i += 1;
+    }
+}

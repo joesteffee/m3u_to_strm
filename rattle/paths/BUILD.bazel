@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Container-path mapping: port of src/paths.rs (emby_path + join_posix). The
+# oracle's emby_path is a Config method looping over the three
+# (container_dir, emby_dir) pairs; the Rattle port takes the dirs as explicit
+# arguments (the naming/media_url convention — no config dependency here). The
+# parity fixture calls this convert_to_emby_path; its container dirs are always
+# the defaults /usr/src/app/{movies,series,livetv}.
+rattle_library(
+    name = "paths",
+    deps = [
+        "@rattle//library/std",
+        "//pytext",
+    ],
+)
+
+rattle_test(
+    name = "paths_test",
+    size = "small",
+    crate = ":paths",
+)
