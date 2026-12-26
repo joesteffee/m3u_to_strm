@@ -2,12 +2,18 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-25 (late) — reviewer note (2026-12-25 18:40) CLOSED: production now
-calls the proved cores (`playlist::starts_with` → `loopprobe::chars_start_with`,
-`extract_quoted_attr` → `attr_value_range`, `pytext::contains_ignore_ascii_case` →
-`bytes_contains`; playlist/pytext depend on the shared `//loopprobe` crate), `parse_walk`
-relabeled MODEL ONLY (not proved for `parse`), and the full suite rerun uncached on Tower →
-"Executed 7 out of 7 tests: 7 tests pass" (EXIT=0). Also landed: `config` full port (46aa5db,
+Last updated: 2026-12-26 — **`log` crate complete and green (c94e1a1, 19/19)**: full
+`src/log.rs` port (level mapping, poison-recovering Mutex capture, `parallel_http_enabled`)
+plus the timestamp machinery Rattle std lacks — a bounds-checked TZif parser (RFC 8536
+§3.2.2: 6-octet ttinfo records, verified against the container's real LA file layout) and
+Hinnant civil-from-days with floor division. Civil/offset tables cross-checked against
+Python datetime (40 rows, incl. negative epochs, leap years, year 9999/10000). Full suite
+on Tower: **8/8 targets green, EXIT=0**. New reviewer note (2026-12-26 02:40): replay the
+184 `should_filter_channel` parity cases against `config::filtered_by_country` — next up.
+Before that: reviewer note (2026-12-25 18:40) CLOSED — production calls the proved cores
+(`playlist::starts_with` → `loopprobe::chars_start_with`, `extract_quoted_attr` →
+`attr_value_range`, `pytext::contains_ignore_ascii_case` → `bytes_contains`), `parse_walk`
+relabeled MODEL ONLY, suite rerun uncached. Also landed: `config` full port (46aa5db,
 13/13) and `paths` (e218934, 9/9 incl. the 12 `convert_to_emby_path` parity cases). Earlier
 the same day: the AnTT loop-invariant attempt (index-only cores PROVED in `loopprobe`; see
 "Reviewer note (2026-12-25 14:40) — ATTEMPTED"), `naming` (37/37, incl. 192 generated parity
@@ -19,7 +25,7 @@ now 2.2.0 and merged into this branch. Do not port it or EMBY_NATIVE_PATHS. See 
 ## Where we are
 
 Step 0 research is done and committed (wiki/). The Bazel + Rattle toolchain is validated on
-Tower. Seven production crates are green on Tower: **`policy`** (the backoff `next_wait` and
+Tower. Eight production crates are green on Tower: **`policy`** (the backoff `next_wait` and
 orphan-guard `too_many_orphans` arithmetic lifted out of `runner.rs`, with AnTT contracts /
 proofs and six unit tests), **`media_url`** (origin rewriting + live-entry handling, nine unit
 tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
@@ -28,9 +34,10 @@ tests mirroring `src/media_url.rs`), **`pytext`** (Python-compatible `py_trim`,
 subset, 37 tests including 192 generated parity fixture cases), **`config`** (the full
 `src/config.rs` port — env parsing, defaults, validation, plus the `CountryRule` +
 `filtered_by_country` policy the parser needs, 13 tests),
-and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests), and **`paths`**
+and **`playlist`** (the M3U entry parser from `src/playlist.rs`, 13 tests), **`paths`**
 (container→Emby path mapping from `src/paths.rs`, 9 tests incl. the 12 `convert_to_emby_path`
-parity cases).
+parity cases), and **`log`** (the full `src/log.rs` port + TZif/POSIX-TZ timestamp machinery,
+19 tests — see "Done" below).
 This also settled the open dialect question:
 `#![dialect(Rust)]` **preserves** `#[total]` proof obligations, and `#[test]` functions can
 call the proved functions in the same crate — so proofs and tests coexist in one crate
@@ -145,6 +152,34 @@ Local authoring copy: /Users/jsteffee/Perplexity/m3u_to_strm/rattle/ (sync with 
   field-comparison ports — Rattle `PartialEq`/`Default` derives unverified here — plus
   build/parse coverage). Negative control: removing the `parse_text` empty-filter fails
   exactly `media_url_base` and `playlist_read_timeout`; restored → suite 7/7.
+- **`log` crate complete and green** (`rattle/log/`, c94e1a1, 2026-12-26): full port of
+  `src/log.rs` — `Level` (Debug=10/Info=20/Warning=30/Error=40) with exact label mapping
+  (`label_for_value` single source of truth; only 10/30/40 map to a label, everything
+  else → "INFO"), min-level gate, `init_from_env` (`LOG_LEVEL`: DEBUG / WARNING|WARN /
+  ERROR, else Info), one-lock `emit` with the stdout sink + capture sink, `Capture`
+  lifecycle (`start` raises to Debug and returns the previous level; `lines`/`lines_at`
+  case-sensitive `" - LABEL - "` filter; end/Drop restores the previous level),
+  `set_level`, `parallel_http_enabled` (`M3U_PARALLEL_HTTP` unset or ≠ "0" → true, "0" →
+  false). Rattle-specific adaptations, all pinned by tests: `Mutex::lock()` returns
+  `Result<MutexGuard, PoisonError>` here, so every lock site uses the oracle's
+  poison-recovery pattern; enums are not `Copy`, so `Level` is never used after a move;
+  `io::write_all` for the sink writes. Timestamps: Rattle std has **no timezone support**,
+  so `chrono::Local`'s `%Y-%m-%d %H:%M:%S` is reproduced by (a) a bounds-checked TZif
+  parser — RFC 8536 §3.2.2 6-octet ttinfo records (utoff i32 BE + isdst u8 + desig_idx
+  u8), v1→v2 fallback, transition binary search — (b) a POSIX-TZ offset parser with
+  glibc's compact `hhmm[ss]` form ("XXX-1234" = 12:34 west), and (c) Hinnant
+  civil-from-days with floor division for negative epochs + chrono-style never-truncating
+  padding (year 10000 renders as "10000"). 19 tests: civil + offset reference tables
+  (40 rows) cross-checked against Python datetime, leap-day and year-9999/10000
+  boundaries, TZif v1/v2 fixtures + v1 fallback + malformed/magic/truncated inputs, live
+  `/usr/share/zoneinfo` resolution (DST edges of 2026; skipped gracefully when the file
+  is absent), POSIX offsets (13 cases), level mapping, capture lifecycle, exact line
+  shape, exact-contains tag filter. Debugging record: the first fixture round failed 5
+  tests — the port's parser was RIGHT (6-octet records per RFC 8536, confirmed against
+  the container's real LA file hexdump); the hand-built fixtures were wrong (7-octet
+  records), one hand-written reference row was wrong (951955199 = 2000-03-01 23:59:59,
+  not 00:00:00 — Python-datetime-verified), and one tag-filter test used a line carrying
+  both tags. All fixed; suite 8/8 green, EXIT=0.
 
 ## Reviewer note (2026-12-24 18:35) — BOTH ITEMS DONE
 
@@ -165,14 +200,15 @@ Nothing was lost, but `rattle/` had never been committed.
    tests still pass. The lower bound is PROVED, not merely tested. Doc comment and the
    UNPROVED entries below are updated.
 
-## Resume note (2026-12-25, latest)
+## Resume note (2026-12-26, latest)
 
-`naming` (fc9ac0a), the `config` slice, and `playlist` are complete and green; since then the
-loopproof attempt landed (`loopprobe`), **`paths`** is done (e218934, 9/9 incl. the 12
-`convert_to_emby_path` parity cases), **`config` full port** is done (46aa5db, 13/13), and the
-reviewer note (2026-12-25 18:40) is CLOSED — production calls the proved cores and `parse_walk`
-is labelled model-only. Suite 7/7 uncached (EXIT=0), Tower in sync. Next in order:
-**item 5 — the IO crates** (fsx, http, emby, strm, log, runner, app/main). BRIEF risk #1
+`log` (c94e1a1, 19/19) is done — suite 8/8 uncached (EXIT=0), Tower in sync. Next in
+order: **the reviewer note (2026-12-26 02:40)** — no Rattle test replays the 184
+`should_filter_channel` cases in `tests/fixtures/parity.json`; add that replay against
+`config::filtered_by_country` (the generator `tools/gen_parity.py` already extracts the
+other groups; extend it or hand-embed the 184 cases). Then the rest of item 5's IO crates:
+fsx (atomic write + rename), http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling
+httpclient), emby client, strm, runner, app/main. BRIEF risk #1
 (`read_dir`) is RESOLVED — signature read off Tower 2026-12-25: `fs/directory.rt:40`
 `pub fn read_dir<P: AsPath + Drop>(path: P) -> io::Result<ReadDir>`; `ReadDir` is an
 `Iterator<Item = io::Result<DirEntry>>` over a 4096-byte `getdents64` buffer (lazy — fine
@@ -367,9 +403,13 @@ end-to-end tests:
    2026-12-25, e218934); see "Done" above. ~~config (rest)~~ — DONE and green (full
    `src/config.rs` port: env parsing, defaults, validation; 13/13, 46aa5db); see "Done" above.
    (media_url is DONE.)
-5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): fsx (atomic write + rename),
-   http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling httpclient), emby client, strm, log
-   (hand-rolled civil-from-days for the timestamp), runner, app/main.
+   **Still missing (reviewer, 2026-12-26 02:40):** no Rattle test replays the 184
+   `should_filter_channel` cases in parity.json. Add that replay against the ported country
+   filter (`config::filtered_by_country`) right after the current `log` work.
+5. **IO crates** (`#![dialect(Rust)]`, unproved like sibling): ~~log~~ DONE (c94e1a1,
+   19/19 — hand-rolled TZif + civil-from-days timestamp machinery, see "Done"), then fsx
+   (atomic write + rename), http (hand-rolled HTTP/1.1 over raw TCP, adapt sibling
+   httpclient), emby client, strm, runner, app/main.
 6. **Differential test**: Rust oracle (rust:1-bookworm, `cargo test --locked` → binary) vs
    Rattle on the same fixtures + a large generated playlist; output trees byte-identical;
    record time + memory for both.
@@ -430,9 +470,9 @@ List unproved items here honestly. IO code is not proved.
   sidesteps that entirely. Behaviour unchanged; 6/6 tests pass.)
 - **policy::too_many_orphans (full ensures): PROVED (Lemmas.Auto, no hand proof).**
 - policy unit tests: 6/6 pass; media_url unit tests: 9/9 pass; pytext unit tests: 3/3 pass;
-  naming unit tests: 37/37 pass; config: 13/13; playlist: 13/13; paths: 9/9 (`bazel test //...`
-  → "Executed 7 out of 7 tests: 7 tests pass", rerun uncached after the rewiring; see Test
-  commands).
+  naming unit tests: 37/37 pass; config: 13/13; playlist: 13/13; paths: 9/9; log: 19/19
+  (`bazel test //...` → "Executed 8 out of 8 tests: 8 tests pass", rerun uncached after the
+  log crate; see Test commands).
 - naming/config/playlist: TESTED, not proved as whole functions — scoping decisions recorded
   under "AnTT proofs required" above (the oracle pins the behaviour through the 192 generated
   parity cases plus hand-written engine/coverage/regression and parser tests). NOTE: the
@@ -457,6 +497,13 @@ List unproved items here honestly. IO code is not proved.
   14:40) — ATTEMPTED". Still open: the `String`/`Vec` building around the cores, the `&str`
   conversions, `py_trim`/`py_split_lines` char-boundary slicing, and `Utf8Stream` (pending the
   http crate).
+- **log: TESTED, not proved** (c94e1a1, 2026-12-26) — IO-bearing (Mutex, stdout sink,
+  zoneinfo file read) and `String`-building, like naming/media_url/paths; the civil-time
+  arithmetic (floor division, Hinnant civil-from-days, TZif binary search) is pure but not
+  `#[total]`. Behaviour pinned by 19 tests incl. a 40-row civil/offset reference table
+  cross-checked against Python datetime, TZif fixtures verified against RFC 8536 §3.2.2 and
+  the container's real LA file layout, and live-zone resolution. No proved-core dependency
+  (deliberately does NOT use loopprobe::bytes_contains for the case-SENSITIVE tag filter).
 - Port-specific proofs (sanitize, parser/UTF-8 termination): sanitize SCOPED HONESTLY (the
   clause is unachievable without breaking parity — `safe_filename("..") == ".."` is pinned by
   parity.json); parser termination/no-OOB now has its index arithmetic PROVED (loopprobe) with
@@ -477,12 +524,12 @@ List unproved items here honestly. IO code is not proved.
 
 ## Test commands
 
-- Sync: `cd rattle && tar czf - policy media_url pytext naming config playlist paths loopprobe | ssh -o BatchMode=yes tower 'tar xzf - -C /mnt/cache/rattle/m3u-to-strm'`
+- Sync: `cd rattle && tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'`
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 7 out of 7 tests: 7 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 13, playlist 13, paths 9).
+  → "Executed 8 out of 8 tests: 8 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  config 13, playlist 13, paths 9, log 19).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
