@@ -2,29 +2,32 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-26 15:22 (http transport half done; reviewer had shortened this file —
+Last updated: 2026-12-26 17:57 (emby client port done; reviewer had shortened this file —
 details in handoff/HISTORY.md).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (12/12 test targets, 157 tests, suite rerun uncached 2026-12-26 15:15)
+## Done (13/13 test targets, 174 tests, suite rerun uncached 2026-12-26 17:57)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 13, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
 engine), http 15 (pure core: query_string, reason, Utf8Stream; transport half: get_text,
 fetch_to_file, error_text, io_text over //httpclient — 10 transport tests incl. https
 rejection, 21 MB streaming download, redirect chain, utf-8 rejection).
+emby 16 (Emby library client: item lookup by container path, per-item + library refresh, orphan
+cleanup, parallel notify/delete on `thread::scope` with an `AtomicUsize` work counter; hand-rolled
+JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE).
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
 
 ## Next (in order)
 
-1. emby client. 2. strm. 3. runner. 4. app/main — includes the BRIEF's "reject https URLs at
+1. strm. 2. runner. 3. app/main — includes the BRIEF's "reject https URLs at
    startup" check (the engine-backed http functions already reject https with a clear error,
    wired and tested; the startup check belongs to the app entry point).
-5. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
+4. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
    same fixtures plus a large generated playlist. Output trees byte-identical; record time and
    memory for both. The proved cores copy each line, so check that large playlists stay fast.
 
@@ -54,6 +57,18 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 - `read_dir` (fs/directory.rt:40) is a lazy iterator of `io::Result<DirEntry>`.
 - Run `bazel test` after each part, keep output short, and port the Rust tests first.
 - Tower has several bazel output folders: check that the test names in a log are ours.
+- Every crate starts with `#![targets("x86_64-linux")]` + `#![dialect(Rust)]`. `dialect(Rust)`
+  sets `unconfined_by_default`, so IO-doing calls need no `#[unconfined]`; without it every IO
+  caller fails "may do any IO". It also switches `std::sync::Mutex` to the Rust-dialect one.
+- User structs are LINEAR (not implicitly droppable): add `#[derive(Drop)]` when a value escapes
+  its scope or the struct holds references. (`Config` needed none — all-owned fields; `Emby`
+  holding `&Config`/`&Logger` did. Std types drop fine.)
+- A function taking a closure by value needs `F: Fn(&T) -> R + Sync + Unconditional + Drop`
+  (`Unconditional` = no `requires`; `Drop` because `Fn` calls borrow, never consume, the closure).
+- Under `dialect(Rust)`, `Mutex::lock()`/`into_inner()` return `Result<_, PoisonError<_>>` (never
+  actually poisoned): use the log crate's `match lock() { Ok(g) => g, Err(p) => p.into_inner() }`.
+  `AtomicUsize` + `Ordering::Relaxed` live in `std::sync::atomic`; `thread::scope`/`spawn` work
+  (spawn needs `T: Send + Drop` and a `logic l` level param, supplied automatically at call sites).
 
 ## Regressions
 
@@ -72,12 +87,13 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 
 ## Test commands
 
-- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
+- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 12 out of 12 tests: 12 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 14, playlist 13, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 5).
+  → "Executed 13 out of 13 tests: 13 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  config 14, playlist 13, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 15,
+  emby 16).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
