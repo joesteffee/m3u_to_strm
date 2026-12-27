@@ -16,9 +16,11 @@
 //! the direct unit tests). Per handoff/STATUS.md this was the plan for the
 //! crate: the patterns are trivial key="value" lookups, not engine patterns.
 //!
-//! Logging is omitted (the `log` module is pinned by a later crate), so the
-//! log-only helpers `truncate` and `log_summary` are not ported, and the
-//! oracle's `group_title` (computed only to be logged) is dropped. The
+//! Logging was omitted at the first port (the `log` module came later);
+//! `log_summary` and its `join_strings` replacement for `Vec::join` were
+//! added 2026-12-27 for the runner port, while the log-only `truncate`
+//! stays unported and the oracle's `group_title` (computed only to be
+//! logged) is dropped. The
 //! oracle's `#[derive(...)]` clauses are dropped too — Rattle derives are
 //! unverified here — and the tests compare fields instead of whole structs.
 //!
@@ -42,6 +44,7 @@ use config::filtered_by_country;
 use config::CountryRule;
 use loopprobe::attr_value_range;
 use loopprobe::chars_start_with;
+use log::Logger;
 use pytext::contains_ignore_ascii_case;
 use pytext::py_split_lines;
 use pytext::py_trim;
@@ -190,6 +193,80 @@ pub fn movie_target(tvg_name: &str) -> String {
 pub fn series_target(tvg_name: &str) -> (String, String) {
     let (season, _episode) = naming::extract_season_episode(tvg_name);
     (naming::parse_series_name(tvg_name), season)
+}
+
+/// Join `values` with `separator` into one string. The oracle uses
+/// `Vec::join`, which the Rattle library does not provide; this is the
+/// documented replacement (see the header note).
+pub fn join_strings(values: &Vec<String>, separator: &str) -> String {
+    let mut joined = String::new();
+    let mut i = 0usize;
+    while i < values.len() {
+        if i == 0 {
+            joined = String::from(values[i].as_str());
+        } else {
+            joined = format!("{}{}{}", joined, separator, values[i].as_str());
+        }
+        i = i + 1;
+    }
+    joined
+}
+
+/// Log the parse summary (oracle: playlist.rs 119-150, `log_summary`). Takes
+/// `logger` instead of the module-level `log` facade (deviation 1 pattern)
+/// and builds the country-code list with `join_strings`.
+pub fn log_summary(logger: &Logger, playlist: &Playlist, rule: &CountryRule) {
+    logger.info(
+        format!("Found {} #EXTINF entries", playlist.extinf_count).as_str(),
+    );
+    if playlist.no_tvg_name_count > 0 {
+        logger.warning(
+            format!(
+                "Skipped {} entries without tvg-name",
+                playlist.no_tvg_name_count
+            )
+            .as_str(),
+        );
+    }
+    match rule {
+        CountryRule::Include(codes) => {
+            logger.info(
+                format!(
+                    "Country code filtering: INCLUDE mode active (only: {})",
+                    join_strings(codes, ", ")
+                )
+                .as_str(),
+            );
+        }
+        CountryRule::Exclude(codes) => {
+            logger.info(
+                format!(
+                    "Country code filtering: EXCLUDE mode active (excluding: {})",
+                    join_strings(codes, ", ")
+                )
+                .as_str(),
+            );
+        }
+        CountryRule::Off => {}
+    }
+    if playlist.filtered_live_count > 0 {
+        logger.info(
+            format!(
+                "Filtered out {} live TV channel(s) based on country code rules",
+                playlist.filtered_live_count
+            )
+            .as_str(),
+        );
+    }
+    logger.info(
+        format!(
+            "Classified: {} movies, {} series, {} live TV",
+            playlist.movies.len(),
+            playlist.series.len(),
+            playlist.live_tv.len()
+        )
+        .as_str(),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -455,5 +532,85 @@ fn empty_input_gives_an_empty_playlist() {
     }
     if p.extinf_count != 0 {
         panic!("no EXTINF lines should be counted");
+    }
+}
+
+#[test]
+fn join_strings_joins_with_the_separator() {
+    let mut values: Vec<String> = Vec::new();
+    values.push(String::from("US"));
+    values.push(String::from("CA"));
+    let joined = join_strings(&values, ", ");
+    if joined.as_str() != "US, CA" {
+        panic!("join must interleave the separator: {}", joined);
+    }
+    let empty: Vec<String> = Vec::new();
+    if join_strings(&empty, ", ").as_str() != "" {
+        panic!("an empty vector must join to the empty string");
+    }
+    let mut single: Vec<String> = Vec::new();
+    single.push(String::from("US"));
+    if join_strings(&single, ", ").as_str() != "US" {
+        panic!("a single value must join without separators");
+    }
+}
+
+#[test]
+fn log_summary_reports_counts_and_filter_mode() {
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let playlist = Playlist {
+        movies: Vec::new(),
+        series: Vec::new(),
+        live_tv: Vec::new(),
+        extinf_count: 3,
+        no_tvg_name_count: 1,
+        filtered_live_count: 2,
+    };
+    let mut codes: Vec<String> = Vec::new();
+    codes.push(String::from("US"));
+    codes.push(String::from("CA"));
+    let rule = CountryRule::Include(codes);
+    log_summary(&logger, &playlist, &rule);
+    let lines = logger.lines();
+    let mut saw_found = false;
+    let mut saw_skipped = false;
+    let mut saw_include = false;
+    let mut saw_filtered = false;
+    let mut saw_classified = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if line.contains("Found 3 #EXTINF entries") {
+            saw_found = true;
+        }
+        if line.contains("Skipped 1 entries without tvg-name") {
+            saw_skipped = true;
+        }
+        if line.contains("Country code filtering: INCLUDE mode active (only: US, CA)") {
+            saw_include = true;
+        }
+        if line.contains("Filtered out 2 live TV channel(s) based on country code rules") {
+            saw_filtered = true;
+        }
+        if line.contains("Classified: 0 movies, 0 series, 0 live TV") {
+            saw_classified = true;
+        }
+        i = i + 1;
+    }
+    if !saw_found {
+        panic!("the EXTINF count must be logged");
+    }
+    if !saw_skipped {
+        panic!("the missing-name count must be logged");
+    }
+    if !saw_include {
+        panic!("the include mode must be logged with the joined codes");
+    }
+    if !saw_filtered {
+        panic!("the filtered live count must be logged");
+    }
+    if !saw_classified {
+        panic!("the classification counts must be logged");
     }
 }
