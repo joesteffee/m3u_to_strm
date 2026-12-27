@@ -8,8 +8,8 @@
 //! Step 1a ported the category layout and reporting helpers (runner.rs
 //! 219-278): `Category`, `CategoryReport`, `report`, and `layout`. Step 1b
 //! adds `find_file_with_url` and `process_category` (runner.rs 280-365);
-//! step 1c adds `cleanup_orphaned` and `cleanup_empty_dirs` (368-446).
-//! Download and the cycle functions follow in the steps listed in
+//! step 1c adds the cleanup pair (368-446) and step 1d adds `download`
+//! (49-95). The cycle functions follow in the steps listed in
 //! `handoff/STATUS.md`.
 //!
 //! Deviations from the oracle (behaviour is identical; only the spelling
@@ -60,10 +60,20 @@
 //!     (deviations 2 and 6) and logs `Path::display()` through `path_str`
 //!     (deviation 7); both walk with index loops instead of iterator
 //!     chains.
+//! 12. `download` takes `logger` (deviation 1) and builds `tmp` with
+//!     `PathBuf::from(config.tmp_playlist.as_str())` — the ported config
+//!     keeps the path as a `String`. The oracle's match guard
+//!     (`Ok(metadata) if metadata.len() == 0`) becomes a nested `if` inside
+//!     the `Ok` arm, `ok_or(...)?` becomes a `match` with an early
+//!     `return Err`, the read timeout reaches `http::fetch_to_file` as raw
+//!     seconds (the ported `http` takes `Option<u64>`, not
+//!     `Option<Duration>`), and `tmp.display()` logs through `path_str`
+//!     (deviation 7).
 
 use config::Config;
 use emby::Emby;
 use fsx::Fs;
+use http::fetch_to_file;
 use log::Logger;
 use naming::extract_content_id;
 use naming::extract_season_episode;
@@ -423,6 +433,75 @@ fn cleanup_empty_dirs(logger: &Logger, fs: &mut Fs, base: &PathBuf) {
         }
         i = i + 1;
     }
+}
+
+/// Fetch the playlist unless the cached copy is fresh enough to reuse
+/// (oracle: runner.rs 49-95). See deviations 1 and 12.
+fn download(logger: &Logger, config: &Config) -> Result<(), String> {
+    let tmp = PathBuf::from(config.tmp_playlist.as_str());
+    let cache_hours = config.m3u_cache_hours;
+
+    let mut should_download = false;
+    let mut reason = String::new();
+    let meta = std::fs::metadata(tmp.as_path());
+    match meta {
+        Err(_) => {
+            should_download = true;
+            reason = String::from("file does not exist");
+        }
+        Ok(metadata) => {
+            if metadata.len() == 0 {
+                should_download = true;
+                reason = String::from("file is empty");
+            } else {
+                let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let age_hours = std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    / 3600.0;
+                if age_hours > cache_hours as f64 {
+                    should_download = true;
+                    reason = format!(
+                        "file is {:.1} hours old (cache: {} hours)",
+                        age_hours, cache_hours
+                    );
+                } else {
+                    logger.info(
+                        format!(
+                            "ℹ️ Using cached playlist (age: {:.1} hours, cache: {} hours)",
+                            age_hours, cache_hours
+                        )
+                        .as_str(),
+                    );
+                }
+            }
+        }
+    }
+
+    if !should_download {
+        logger.debug(
+            format!("Using existing playlist file: {}", path_str(&tmp).as_str()).as_str(),
+        );
+        return Ok(());
+    }
+
+    let url = match &config.m3u_url {
+        Some(found) => found.as_str(),
+        None => return Err(String::from("M3U_URL is not set")),
+    };
+    // Rebuild the timeout with a deref-copy: moving an `Option` field out of
+    // `&Config` is not allowed, and `Option`'s `Copy`-ness is unverified.
+    let read_timeout = match &config.playlist_read_timeout_seconds {
+        Some(value) => Some(*value),
+        None => None,
+    };
+    logger.info(
+        format!("⬇️ Downloading playlist from {} ({})", url, reason).as_str(),
+    );
+    fetch_to_file(url, &tmp, read_timeout)?;
+    logger.info(format!("✅ Saved to {}", path_str(&tmp).as_str()).as_str());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -839,5 +918,81 @@ fn cleanup_orphaned_refuses_when_too_many_files_are_missing() {
     }
     if !saw_guard {
         panic!("the orphan guard must warn and remove nothing");
+    }
+}
+
+#[test]
+fn download_reuses_a_fresh_playlist_file() {
+    let dir = temp_dir("m3u-runner-download-cache");
+    let tmp = dir.join("playlist.m3u");
+    std::fs::write(tmp.as_path(), "#EXTM3U\n").unwrap();
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&tmp);
+    config.m3u_cache_hours = 24;
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let outcome = download(&logger, &config);
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("a fresh cached playlist must be reused: {}", error),
+    }
+    let lines = logger.lines();
+    let mut saw_cached = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains("Using cached playlist") {
+            saw_cached = true;
+        }
+        i = i + 1;
+    }
+    if !saw_cached {
+        panic!("the cache reuse must be logged");
+    }
+}
+
+#[test]
+fn download_reports_a_missing_url_when_the_playlist_is_absent() {
+    let dir = temp_dir("m3u-runner-download-nourl");
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&dir.join("absent.m3u"));
+    let logger = Logger::new();
+    let outcome = download(&logger, &config);
+    match outcome {
+        Err(error) => {
+            if !error.as_str().contains("M3U_URL is not set") {
+                panic!("the error must name the missing variable: {}", error);
+            }
+        }
+        Ok(()) => panic!("a missing playlist with no M3U_URL must fail"),
+    }
+}
+
+#[test]
+fn download_attempts_a_stale_playlist_and_reports_fetch_failure() {
+    let dir = temp_dir("m3u-runner-download-stale");
+    let tmp = dir.join("playlist.m3u");
+    std::fs::write(tmp.as_path(), "#EXTM3U\n").unwrap();
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&tmp);
+    config.m3u_cache_hours = 0;
+    config.m3u_url = Some(String::from("http://127.0.0.1:1/playlist.m3u"));
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let outcome = download(&logger, &config);
+    match outcome {
+        Err(_) => {}
+        Ok(()) => panic!("a stale playlist with an unreachable URL must fail"),
+    }
+    let lines = logger.lines();
+    let mut saw_attempt = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains("Downloading playlist from http://127.0.0.1:1/playlist.m3u") {
+            saw_attempt = true;
+        }
+        i = i + 1;
+    }
+    if !saw_attempt {
+        panic!("the download attempt must be logged with its reason");
     }
 }
