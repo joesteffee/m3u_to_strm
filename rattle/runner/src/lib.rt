@@ -8,9 +8,10 @@
 //! Step 1a ported the category layout and reporting helpers (runner.rs
 //! 219-278): `Category`, `CategoryReport`, `report`, and `layout`. Step 1b
 //! adds `find_file_with_url` and `process_category` (runner.rs 280-365);
-//! step 1c adds the cleanup pair (368-446) and step 1d adds `download`
-//! (49-95). The cycle functions follow in the steps listed in
-//! `handoff/STATUS.md`.
+//! step 1c adds the cleanup pair (368-446), step 1d adds `download`
+//! (49-95), and step 1e adds `process` (98-220) and `run_cycle` (43-46),
+//! completing the runner's production port (`folders_for` and `Stats` stay
+//! skipped per `handoff/STATUS.md`).
 //!
 //! Deviations from the oracle (behaviour is identical; only the spelling
 //! differs where Rattle's surface differs):
@@ -69,17 +70,32 @@
 //!     seconds (the ported `http` takes `Option<u64>`, not
 //!     `Option<Duration>`), and `tmp.display()` logs through `path_str`
 //!     (deviation 7).
+//! 13. `process` takes `logger` (deviation 1); `tmp_playlist`, `movies_dir`,
+//!     `series_dir`, and `livetv_dir` are `String` in the ported config, so
+//!     each becomes a `PathBuf::from` at the top of the function. The
+//!     oracle's `ok_or_else(...)?` becomes a `match` with an early
+//!     `return Err`, `iter_mut().chain(...)` becomes two index loops,
+//!     `Vec::join` becomes `playlist::join_strings`, `map_err(io_text)`
+//!     becomes a `match`, and the `BTreeSet`-to-`Vec` conversion for
+//!     `emby.batch_refresh` drains `Iter::next` in a `loop` (deviations 2
+//!     and 6). `tmp.display()` logs through `path_str` (deviation 7).
 
 use config::Config;
 use emby::Emby;
 use fsx::Fs;
 use http::fetch_to_file;
+use http::io_text;
 use log::Logger;
+use media_url::rewrite_live_tv_entry;
+use media_url::rewrite_media_url;
 use naming::extract_content_id;
 use naming::extract_season_episode;
 use naming::parse_movie_name;
 use naming::parse_series_name;
 use playlist::Item;
+use playlist::join_strings;
+use playlist::log_summary;
+use playlist::parse;
 use policy::too_many_orphans;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -502,6 +518,211 @@ fn download(logger: &Logger, config: &Config) -> Result<(), String> {
     fetch_to_file(url, &tmp, read_timeout)?;
     logger.info(format!("✅ Saved to {}", path_str(&tmp).as_str()).as_str());
     Ok(())
+}
+
+/// Rebuild movies, series, and live TV from the playlist file
+/// (oracle: runner.rs 98-220). See deviations 1 and 13.
+pub fn process(
+    logger: &Logger,
+    config: &Config,
+    emby: &Emby<'_>,
+    fs: &mut Fs,
+) -> Result<(), String> {
+    let tmp = PathBuf::from(config.tmp_playlist.as_str());
+    let text_opt = fs.read_lossy(&tmp);
+    let text = match text_opt {
+        Some(value) => value,
+        None => {
+            return Err(format!(
+                "Cannot read playlist file {}",
+                path_str(&tmp).as_str()
+            ));
+        }
+    };
+
+    let rule = config.country_rule();
+    let mut parsed = parse(text.as_str(), &rule);
+    let base = &config.media_url_base;
+    match base {
+        Some(base_url) => {
+            let mut mi = 0usize;
+            while mi < parsed.movies.len() {
+                let url =
+                    rewrite_media_url(parsed.movies[mi].url.as_str(), base_url.as_str());
+                parsed.movies[mi].url = url;
+                mi = mi + 1;
+            }
+            let mut si = 0usize;
+            while si < parsed.series.len() {
+                let url =
+                    rewrite_media_url(parsed.series[si].url.as_str(), base_url.as_str());
+                parsed.series[si].url = url;
+                si = si + 1;
+            }
+            let mut li = 0usize;
+            while li < parsed.live_tv.len() {
+                let entry =
+                    rewrite_live_tv_entry(parsed.live_tv[li].as_str(), base_url.as_str());
+                parsed.live_tv[li] = entry;
+                li = li + 1;
+            }
+        }
+        None => {}
+    }
+    log_summary(logger, &parsed, &rule);
+
+    if parsed.is_empty() {
+        logger.warning("⚠️ Playlist contains no valid items (0 movies, 0 series, 0 live TV)");
+        logger.warning("⚠️ Skipping orphan cleanup to prevent accidental mass deletion");
+        logger.warning("⚠️ This may indicate a download failure or invalid playlist file");
+        let present = std::fs::metadata(tmp.as_path());
+        let exists = match present {
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if exists {
+            let removed = std::fs::remove_file(tmp.as_path());
+            match removed {
+                Ok(()) => {
+                    logger.info(
+                        format!(
+                            "🗑 Deleted invalid playlist file {} (will be redownloaded next run)",
+                            path_str(&tmp).as_str()
+                        )
+                        .as_str(),
+                    );
+                }
+                Err(error) => {
+                    logger.warning(
+                        format!(
+                            "⚠️ Error deleting invalid playlist file {}: {}",
+                            path_str(&tmp).as_str(),
+                            io_text(&error)
+                        )
+                        .as_str(),
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut processed_movies: BTreeSet<String> = BTreeSet::new();
+    let mut processed_series: BTreeSet<String> = BTreeSet::new();
+    let mut items_processed = 0usize;
+
+    logger.info(format!("Processing {} movie(s)", parsed.movies.len()).as_str());
+    if config.max_items_per_run > 0 {
+        logger.info(
+            format!(
+                "Item processing limit: {} (movies + series, excluding Live TV)",
+                config.max_items_per_run
+            )
+            .as_str(),
+        );
+    }
+
+    let movie_category = Category::Movie;
+    let movies = process_category(
+        logger,
+        config,
+        emby,
+        fs,
+        &parsed.movies,
+        &mut items_processed,
+        &mut processed_movies,
+        &movie_category,
+    )?;
+    report(logger, &movies, "Movies");
+    if !movies.new_directories.is_empty() {
+        let mut movie_dirs: Vec<String> = Vec::new();
+        let mut movie_iter = movies.new_directories.iter();
+        loop {
+            let got = movie_iter.next();
+            match got {
+                Some(dir) => movie_dirs.push(dir.clone()),
+                None => break,
+            }
+        }
+        emby.batch_refresh(&movie_dirs);
+    }
+
+    let series_category = Category::Series;
+    let series = process_category(
+        logger,
+        config,
+        emby,
+        fs,
+        &parsed.series,
+        &mut items_processed,
+        &mut processed_series,
+        &series_category,
+    )?;
+    report(logger, &series, "Series");
+    if !series.new_directories.is_empty() {
+        let mut series_dirs: Vec<String> = Vec::new();
+        let mut series_iter = series.new_directories.iter();
+        loop {
+            let got = series_iter.next();
+            match got {
+                Some(dir) => series_dirs.push(dir.clone()),
+                None => break,
+            }
+        }
+        emby.batch_refresh(&series_dirs);
+    }
+
+    if series.limit_reached {
+        logger.info(
+            format!(
+                "ℹ️ Processed {} items (limit: {}). Remaining items will be processed on next run.",
+                items_processed, config.max_items_per_run
+            )
+            .as_str(),
+        );
+    }
+
+    if !parsed.live_tv.is_empty() {
+        logger.info(
+            format!("Processing {} live TV channel(s)", parsed.live_tv.len()).as_str(),
+        );
+        let livetv = PathBuf::from(config.livetv_dir.as_str());
+        let _ = fs.create_dir_all(&livetv);
+        let live_file = livetv.join("livetv.m3u");
+        let joined = join_strings(&parsed.live_tv, "\n");
+        let written = fs.write_file(&live_file, joined.as_str());
+        match written {
+            Ok(()) => {}
+            Err(error) => return Err(io_text(&error)),
+        }
+        logger.debug(
+            format!("Live TV playlist saved to {}", path_str(&live_file).as_str()).as_str(),
+        );
+    }
+
+    let movies_base = PathBuf::from(config.movies_dir.as_str());
+    let series_base = PathBuf::from(config.series_dir.as_str());
+    cleanup_orphaned(logger, config, emby, fs, &processed_movies, &movies_base, "movie");
+    cleanup_orphaned(logger, config, emby, fs, &processed_series, &series_base, "series");
+
+    if config.remove_files {
+        cleanup_empty_dirs(logger, fs, &movies_base);
+        cleanup_empty_dirs(logger, fs, &series_base);
+    }
+
+    logger.info("✅ Processing complete.");
+    Ok(())
+}
+
+/// Download then process, one full pass (oracle: runner.rs 43-46).
+pub fn run_cycle(
+    logger: &Logger,
+    config: &Config,
+    emby: &Emby<'_>,
+    fs: &mut Fs,
+) -> Result<(), String> {
+    download(logger, config)?;
+    process(logger, config, emby, fs)
 }
 
 #[cfg(test)]
@@ -994,5 +1215,180 @@ fn download_attempts_a_stale_playlist_and_reports_fetch_failure() {
     }
     if !saw_attempt {
         panic!("the download attempt must be logged with its reason");
+    }
+}
+
+#[test]
+fn process_fails_when_the_playlist_file_is_missing() {
+    let dir = temp_dir("m3u-runner-process-missing");
+    let tmp = dir.join("playlist.m3u");
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&tmp);
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let outcome = process(&logger, &config, &emby, &mut fs);
+    match outcome {
+        Err(error) => {
+            if !error.contains("Cannot read playlist file") {
+                panic!("the error must name the unreadable file: {}", error);
+            }
+        }
+        Ok(()) => panic!("a missing playlist file must fail the run"),
+    }
+}
+
+#[test]
+fn process_deletes_an_empty_playlist_and_skips_cleanup() {
+    let dir = temp_dir("m3u-runner-process-empty");
+    let tmp = dir.join("playlist.m3u");
+    std::fs::write(tmp.as_path(), "#EXTM3U\n").unwrap();
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&tmp);
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let outcome = process(&logger, &config, &emby, &mut fs);
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("an empty playlist must complete cleanly: {}", error),
+    }
+    let still_there = std::fs::read_to_string(tmp.as_path());
+    match still_there {
+        Ok(_) => panic!("the invalid playlist file must be deleted"),
+        Err(_) => {}
+    }
+    let lines = logger.lines();
+    let mut saw_warning = false;
+    let mut saw_delete = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i]
+            .as_str()
+            .contains("Playlist contains no valid items (0 movies, 0 series, 0 live TV)")
+        {
+            saw_warning = true;
+        }
+        if lines[i].as_str().contains("Deleted invalid playlist file") {
+            saw_delete = true;
+        }
+        i = i + 1;
+    }
+    if !saw_warning {
+        panic!("the empty-playlist warning must be logged");
+    }
+    if !saw_delete {
+        panic!("the deletion of the invalid playlist must be logged");
+    }
+}
+
+#[test]
+fn process_writes_a_movie_strm_and_completes() {
+    let dir = temp_dir("m3u-runner-process-movie");
+    let movies = dir.join("movies");
+    let tmp = dir.join("playlist.m3u");
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-name=\"The Matrix (1999)\" group-title=\"Movies\",The Matrix\nhttp://example.org/movie/matrix.mp4\n";
+    std::fs::write(tmp.as_path(), text).unwrap();
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&tmp);
+    config.movies_dir = path_str(&movies);
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let outcome = process(&logger, &config, &emby, &mut fs);
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("the pipeline must complete: {}", error),
+    }
+    let expected = movies
+        .join("The Matrix (1999)")
+        .join("The Matrix (1999).strm");
+    let written = std::fs::read_to_string(expected.as_path()).unwrap();
+    if !written.as_str().contains("http://example.org/movie/matrix.mp4") {
+        panic!("the written STRM must hold the playlist url");
+    }
+    let lines = logger.lines();
+    let mut saw_processing = false;
+    let mut saw_report = false;
+    let mut saw_summary = false;
+    let mut saw_complete = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains("Processing 1 movie(s)") {
+            saw_processing = true;
+        }
+        if lines[i].as_str().contains("Movies: 1 added, 0 updated") {
+            saw_report = true;
+        }
+        if lines[i].as_str().contains("Classified: 1 movies, 0 series, 0 live TV") {
+            saw_summary = true;
+        }
+        if lines[i].as_str().contains("✅ Processing complete.") {
+            saw_complete = true;
+        }
+        i = i + 1;
+    }
+    if !saw_processing {
+        panic!("the movie processing line must be logged");
+    }
+    if !saw_report {
+        panic!("the movies report must be logged");
+    }
+    if !saw_summary {
+        panic!("the playlist summary must be logged");
+    }
+    if !saw_complete {
+        panic!("the completion line must be logged");
+    }
+}
+
+#[test]
+fn process_writes_the_live_tv_playlist() {
+    let dir = temp_dir("m3u-runner-process-livetv");
+    let tmp = dir.join("playlist.m3u");
+    let livetv = dir.join("livetv");
+    let text = "#EXTM3U\n#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://example.org/live/333/cnn.ts\n";
+    std::fs::write(tmp.as_path(), text).unwrap();
+    let mut config = config::default_config();
+    config.tmp_playlist = path_str(&tmp);
+    config.livetv_dir = path_str(&livetv);
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let outcome = process(&logger, &config, &emby, &mut fs);
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("the live TV pipeline must complete: {}", error),
+    }
+    let live_file = livetv.join("livetv.m3u");
+    let written = std::fs::read_to_string(live_file.as_path()).unwrap();
+    if !written.as_str().contains("CNN") {
+        panic!("the live TV playlist must hold the channel entry");
+    }
+    if !written.as_str().contains("http://example.org/live/333/cnn.ts") {
+        panic!("the live TV playlist must hold the channel url");
+    }
+    let lines = logger.lines();
+    let mut saw_processing = false;
+    let mut saw_saved = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains("Processing 1 live TV channel(s)") {
+            saw_processing = true;
+        }
+        if lines[i].as_str().contains("Live TV playlist saved to") {
+            saw_saved = true;
+        }
+        i = i + 1;
+    }
+    if !saw_processing {
+        panic!("the live TV processing line must be logged");
+    }
+    if !saw_saved {
+        panic!("the saved-live-TV debug line must be logged");
     }
 }

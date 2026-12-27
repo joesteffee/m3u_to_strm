@@ -4,9 +4,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # downloads the playlist, writes STRM files, and cleans up what the
 # playlist no longer has. Grows in the steps listed in handoff/STATUS.md;
 # step 1a ports the category layout and reporting helpers (runner.rs
-# 219-278), step 1b adds find_file_with_url and process_category
-# (runner.rs 280-365), step 1c adds cleanup_orphaned and cleanup_empty_dirs
-# (runner.rs 368-446), step 1d adds download (runner.rs 49-95).
+# 219-278); step 1b adds find_file_with_url + process_category (runner.rs
+# 280-365); step 1c adds cleanup_orphaned + cleanup_empty_dirs (368-446);
+# step 1d adds download (49-95); step 1e adds process (98-220) + run_cycle
+# (43-46), completing the production port.
 rattle_library(
     name = "runner",
     deps = [
@@ -16,6 +17,7 @@ rattle_library(
         "//fsx",
         "//http",
         "//log",
+        "//media_url",
         "//naming",
         "//playlist",
         "//policy",
