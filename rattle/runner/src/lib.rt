@@ -2210,3 +2210,272 @@ fn the_playlist_cache_reports_why_it_redownloads() {
         panic!("a 1 hour cache must reject a 9 hour old file");
     }
 }
+
+/// True when two manifests hold exactly the same entries.
+#[cfg(test)]
+fn same_manifest(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
+    let left = sorted_vec(a);
+    let right = sorted_vec(b);
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut same = true;
+    let mut i = 0usize;
+    while i < left.len() {
+        if left[i] != right[i] {
+            same = false;
+        }
+        i = i + 1;
+    }
+    same
+}
+
+#[test]
+fn an_empty_playlist_never_deletes_existing_files() {
+    let mut harness = Harness::new("empty_playlist", PLAYLIST, EMBY_OFF);
+    harness.config.remove_orphaned = true;
+    harness.config.remove_files = true;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    let before = harness.library();
+    if before.len() != 3 {
+        panic!("the first pass must write three library files");
+    }
+
+    // A playlist that parses to zero usable items, e.g. a provider returning
+    // an error page (this entry has no tvg-name, so it is dropped).
+    harness.set_playlist("#EXTM3U\n#EXTINF:-1 tvg-id=\"x\" group-title=\"Movies\", junk\nhttp://x/y\n");
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("empty pass: {}", error),
+    }
+
+    if !harness.logged("⚠️ Playlist contains no valid items") {
+        panic!("the empty-playlist warning must be logged");
+    }
+    if !harness.logged("⚠️ Skipping orphan cleanup to prevent accidental mass deletion") {
+        panic!("the cleanup guard must be logged");
+    }
+    if !same_manifest(&before, &harness.library()) {
+        panic!("an empty playlist must delete nothing");
+    }
+}
+
+#[test]
+fn orphaned_files_are_removed_only_when_asked() {
+    let mut harness = Harness::new("orphan_only_when_asked", PLAYLIST, EMBY_OFF);
+    harness.write(
+        "movies/Old Movie/Old Movie.strm",
+        "http://example.org/movie/1/old.mkv",
+    );
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass without REMOVE_ORPHANED: {}", error),
+    }
+    if !harness.exists("movies/Old Movie/Old Movie.strm") {
+        panic!("a pass without REMOVE_ORPHANED must not remove anything");
+    }
+    if harness.logged("orphaned") {
+        panic!("a pass without REMOVE_ORPHANED must not log cleanup");
+    }
+
+    harness.config.remove_orphaned = true;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass with REMOVE_ORPHANED: {}", error),
+    }
+    if harness.exists("movies/Old Movie/Old Movie.strm") {
+        panic!("the orphan must be removed");
+    }
+    if !harness.logged("Found 1 orphaned movie STRM file(s) to remove") {
+        panic!("the orphan removal must be logged");
+    }
+    if !harness.exists(MOVIE_STRM) {
+        panic!("the library file must stay");
+    }
+}
+
+#[test]
+fn remove_files_deletes_directories_left_empty() {
+    let mut harness = Harness::new("remove_files_dirs", PLAYLIST, EMBY_OFF);
+    harness.write(
+        "movies/Gone/Gone.strm",
+        "http://example.org/movie/2/gone.mkv",
+    );
+    harness.config.remove_orphaned = true;
+    harness.config.remove_files = true;
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass: {}", error),
+    }
+
+    if harness.exists("movies/Gone") {
+        panic!("an emptied directory should go");
+    }
+    if !harness.exists(MOVIE_STRM) {
+        panic!("the library file must stay");
+    }
+}
+
+#[test]
+fn max_items_per_run_limits_new_items_and_resumes_later() {
+    let playlist = "#EXTM3U\n#EXTINF:-1 tvg-name=\"A (2001)\" group-title=\"Movies\",A\nhttp://example.org/movie/1/a.mkv\n#EXTINF:-1 tvg-name=\"B (2002)\" group-title=\"Movies\",B\nhttp://example.org/movie/2/b.mkv\n#EXTINF:-1 tvg-name=\"C (2003)\" group-title=\"Movies\",C\nhttp://example.org/movie/3/c.mkv\n";
+    let mut harness = Harness::new("max_items", playlist, EMBY_OFF);
+    harness.config.max_items_per_run = 2;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("limited pass: {}", error),
+    }
+
+    if !harness.exists("movies/A (2001)/A (2001).strm") {
+        panic!("the first item must be written");
+    }
+    if !harness.exists("movies/B (2002)/B (2002).strm") {
+        panic!("the second item must be written");
+    }
+    if harness.exists("movies/C (2003)/C (2003).strm") {
+        panic!("the third item must wait for the next pass");
+    }
+    if !harness.logged("Item processing limit: 2 (movies + series, excluding Live TV)") {
+        panic!("the limit must be logged");
+    }
+    if !harness.logged("⚠️ Item processing limit reached (2). Skipping remaining 1 movie(s)") {
+        panic!("the limit warning must be logged");
+    }
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("second pass: {}", error),
+    }
+    if !harness.exists("movies/C (2003)/C (2003).strm") {
+        panic!("the next pass must resume with the skipped item");
+    }
+}
+
+#[test]
+fn country_codes_filter_live_tv_only() {
+    let playlist = "#EXTM3U\n#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://example.org/live/1/cnn.ts\n#EXTINF:-1 tvg-name=\"FR| France 2\" group-title=\"News\",France 2\nhttp://example.org/live/2/france2.ts\n#EXTINF:-1 tvg-name=\"The Matrix (1999)\" group-title=\"Movies\",The Matrix\nhttp://example.org/movie/111/the-matrix.mkv\n";
+    let mut harness = Harness::new("country_filter", playlist, EMBY_OFF);
+    let mut codes: Vec<String> = Vec::new();
+    codes.push(String::from("US"));
+    harness.config.filter_country_codes = codes;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass: {}", error),
+    }
+
+    let live = harness.read(LIVE_M3U);
+    if live.contains("CNN") {
+        panic!("US| CNN should be filtered out");
+    }
+    if !harness.logged("Filtered out 1 live TV channel(s) based on country code rules") {
+        panic!("the filter summary must be logged");
+    }
+    if !harness.exists(MOVIE_STRM) {
+        panic!("country codes must not touch movies");
+    }
+}
+
+#[test]
+fn included_country_codes_keep_only_matching_channels() {
+    let mut harness = Harness::new("country_include", PLAYLIST, EMBY_OFF);
+    let mut codes: Vec<String> = Vec::new();
+    codes.push(String::from("gb"));
+    harness.config.include_country_codes = codes;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass: {}", error),
+    }
+
+    // Nothing matches GB, so no live TV playlist is written at all.
+    if harness.exists(LIVE_M3U) {
+        panic!("no live TV playlist should be written");
+    }
+    if !harness.logged("Filtered out 1 live TV channel(s) based on country code rules") {
+        panic!("the filter summary must be logged");
+    }
+}
+
+#[test]
+fn two_versions_of_a_title_get_id_based_filenames() {
+    let playlist = "#EXTM3U\n#EXTINF:-1 tvg-name=\"Big Movie (2020)\" group-title=\"Movies\",Big\nhttp://example.org/movie/a/111.mkv\n#EXTINF:-1 tvg-name=\"Big Movie (2020)\" group-title=\"Movies\",Big\nhttp://example.org/movie/b/222.mkv\n";
+    let harness = Harness::new("two_versions", playlist, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass: {}", error),
+    }
+
+    if harness.read("movies/Big Movie (2020)/Big Movie (2020).strm").as_str()
+        != "http://example.org/movie/a/111.mkv"
+    {
+        panic!("the first version keeps the plain name");
+    }
+    if harness.read("movies/Big Movie (2020)/Big Movie (2020) [222].strm").as_str()
+        != "http://example.org/movie/b/222.mkv"
+    {
+        panic!("the second version gets the id suffix");
+    }
+}
+
+#[test]
+fn an_incomplete_playlist_does_not_empty_the_library() {
+    let mut harness = Harness::new("incomplete_playlist", PLAYLIST, EMBY_OFF);
+    harness.config.remove_orphaned = true;
+    let mut index = 0usize;
+    while index < 60 {
+        let relative = format!("series/Show {}/Season 1/S01E01.strm", index);
+        harness.write(relative.as_str(), "http://example.org/series/1/old.mkv");
+        index = index + 1;
+    }
+    harness.write(
+        "movies/Old Movie/Old Movie.strm",
+        "http://example.org/movie/1/old.mkv",
+    );
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass with most series missing: {}", error),
+    }
+    if !harness.exists("series/Show 0/Season 1/S01E01.strm") {
+        panic!("the series guard must keep the shows");
+    }
+    if !harness.exists("series/Show 59/Season 1/S01E01.strm") {
+        panic!("the series guard must keep the shows");
+    }
+    if !harness.logged("60 of 61 series STRM file(s) are missing") {
+        panic!("the guard must report the missing count");
+    }
+    // The limit is per library: the movie clean-up still happens.
+    if harness.exists("movies/Old Movie/Old Movie.strm") {
+        panic!("the movie clean-up must still happen");
+    }
+
+    harness.config.max_orphan_percent = 100;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass without a limit: {}", error),
+    }
+    if harness.exists("series/Show 0/Season 1/S01E01.strm") {
+        panic!("without the limit the shows must go");
+    }
+    if !harness.exists(SERIES_STRM) {
+        panic!("the library series must stay");
+    }
+}
