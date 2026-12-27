@@ -5,7 +5,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # playlist no longer has. Grows in the steps listed in handoff/STATUS.md;
 # step 1a ports the category layout and reporting helpers (runner.rs
 # 219-278), step 1b adds find_file_with_url and process_category
-# (runner.rs 280-365).
+# (runner.rs 280-365), step 1c adds cleanup_orphaned and cleanup_empty_dirs
+# (runner.rs 368-446).
 rattle_library(
     name = "runner",
     deps = [
@@ -16,6 +17,7 @@ rattle_library(
         "//log",
         "//naming",
         "//playlist",
+        "//policy",
         "//strm",
     ],
 )

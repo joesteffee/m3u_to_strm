@@ -7,8 +7,9 @@
 //!
 //! Step 1a ported the category layout and reporting helpers (runner.rs
 //! 219-278): `Category`, `CategoryReport`, `report`, and `layout`. Step 1b
-//! adds `find_file_with_url` and `process_category` (runner.rs 280-365).
-//! Cleanup, download, and the cycle functions follow in the steps listed in
+//! adds `find_file_with_url` and `process_category` (runner.rs 280-365);
+//! step 1c adds `cleanup_orphaned` and `cleanup_empty_dirs` (368-446).
+//! Download and the cycle functions follow in the steps listed in
 //! `handoff/STATUS.md`.
 //!
 //! Deviations from the oracle (behaviour is identical; only the spelling
@@ -54,6 +55,11 @@
 //! 10. `opt_str` (the same helper shape `emby` uses) turns the
 //!     `Option<String>` content id into the `Option<&str>` `strm::write`
 //!     wants, in place of the oracle's `as_deref`.
+//! 11. The cleanup pair takes `logger` first and `base: &PathBuf` (the
+//!     oracle's `&Path`); `cleanup_orphaned` keeps orphans as `Vec<String>`
+//!     (deviations 2 and 6) and logs `Path::display()` through `path_str`
+//!     (deviation 7); both walk with index loops instead of iterator
+//!     chains.
 
 use config::Config;
 use emby::Emby;
@@ -64,6 +70,7 @@ use naming::extract_season_episode;
 use naming::parse_movie_name;
 use naming::parse_series_name;
 use playlist::Item;
+use policy::too_many_orphans;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use strm::write;
@@ -285,6 +292,137 @@ fn process_category(
         new_directories: new_directories,
         limit_reached: limit_reached,
     })
+}
+
+/// Delete STRM files the playlist no longer mentions, then drop folders that
+/// became empty (oracle: runner.rs 368-423). See deviation 11.
+fn cleanup_orphaned(
+    logger: &Logger,
+    config: &Config,
+    emby: &Emby<'_>,
+    fs: &mut Fs,
+    processed: &BTreeSet<String>,
+    base: &PathBuf,
+    content_type: &str,
+) {
+    if !config.remove_orphaned {
+        return;
+    }
+
+    let existing = fs.walk_strm(base);
+    let total = existing.len();
+    let mut orphans: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < existing.len() {
+        let text = path_str(&existing[i]);
+        if !processed.contains(&text) {
+            orphans.push(text);
+        }
+        i = i + 1;
+    }
+
+    // A truncated playlist would otherwise wipe whole folders: when the
+    // missing share is too large, remove nothing at all.
+    if too_many_orphans(orphans.len(), total, config.max_orphan_percent) {
+        logger.warning(
+            format!(
+                "⚠️ {} of {} {} STRM file(s) are missing from the playlist, more than MAX_ORPHAN_PERCENT={} allows. The playlist is probably incomplete, so nothing was removed",
+                orphans.len(),
+                total,
+                content_type,
+                config.max_orphan_percent
+            )
+            .as_str(),
+        );
+        return;
+    }
+
+    if !orphans.is_empty() {
+        logger.info(
+            format!(
+                "Found {} orphaned {} STRM file(s) to remove",
+                orphans.len(),
+                content_type
+            )
+            .as_str(),
+        );
+        // One parallel pass removes the library items behind the files.
+        let deleted_from_emby = emby.delete_all(&orphans);
+
+        let mut j = 0usize;
+        while j < orphans.len() {
+            let orphan_path = PathBuf::from(orphans[j].as_str());
+            let removed = fs.remove_file(&orphan_path);
+            match removed {
+                Ok(()) => {
+                    logger.debug(
+                        format!("🗑 Removed orphaned file: {}", orphans[j].as_str()).as_str(),
+                    );
+                }
+                Err(error) => {
+                    logger.warning(
+                        format!(
+                            "⚠️ Error removing orphaned file {}: {}",
+                            orphans[j].as_str(),
+                            error
+                        )
+                        .as_str(),
+                    );
+                }
+            }
+            j = j + 1;
+        }
+
+        if deleted_from_emby > 0 {
+            logger.info(
+                format!(
+                    "✅ Deleted {} orphaned {} item(s) from Emby library",
+                    deleted_from_emby, content_type
+                )
+                .as_str(),
+            );
+        }
+    }
+
+    cleanup_empty_dirs(logger, fs, base);
+}
+
+/// Remove top-level folders that no longer contain a STRM file anywhere below
+/// them (oracle: runner.rs 426-446). See deviation 11.
+fn cleanup_empty_dirs(logger: &Logger, fs: &mut Fs, base: &PathBuf) {
+    let entries = fs.entries(base);
+    let mut i = 0usize;
+    while i < entries.len() {
+        let entry = &entries[i];
+        if entry.is_dir {
+            let directory = base.join(entry.name.as_str());
+            let has_strm = fs.has_strm_under(&directory);
+            if !has_strm {
+                logger.info(
+                    format!(
+                        "🗑 Removing empty or orphaned directory: {}",
+                        path_str(&directory).as_str()
+                    )
+                    .as_str(),
+                );
+                let removed = fs.remove_dir_all(&directory);
+                match removed {
+                    Ok(()) => {}
+                    Err(error) => {
+                        logger.warning(
+                            format!(
+                                "⚠️ Error removing directory {}: {}",
+                                path_str(&directory).as_str(),
+                                error
+                            )
+                            .as_str(),
+                        );
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
 }
 
 #[cfg(test)]
@@ -553,5 +691,153 @@ fn process_category_stops_at_the_processing_limit() {
     }
     if !saw_limit {
         panic!("the limit warning must be logged");
+    }
+}
+
+#[test]
+fn cleanup_orphaned_keeps_everything_when_removal_is_disabled() {
+    let dir = temp_dir("m3u-runner-cleanup-off");
+    let _ = std::fs::create_dir_all(dir.join("Aliens (1986)").as_path());
+    let orphan_file = dir.join("Aliens (1986)").join("Aliens (1986).strm");
+    std::fs::write(orphan_file.as_path(), "http://example.org/aliens.mp4").unwrap();
+    let mut config = config::default_config();
+    config.remove_orphaned = false;
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let processed: BTreeSet<String> = BTreeSet::new();
+    cleanup_orphaned(&logger, &config, &emby, &mut fs, &processed, &dir, "movie");
+    let kept = std::fs::read_to_string(orphan_file.as_path()).unwrap();
+    if !kept.as_str().contains("http://example.org/aliens.mp4") {
+        panic!("nothing may be removed while the flag is off");
+    }
+    if logger.lines().len() != 0 {
+        panic!("a disabled cleanup must log nothing");
+    }
+}
+
+#[test]
+fn cleanup_orphaned_removes_files_the_playlist_no_longer_has() {
+    let dir = temp_dir("m3u-runner-cleanup");
+    let _ = std::fs::create_dir_all(dir.join("The Matrix (1999)").as_path());
+    let _ = std::fs::create_dir_all(dir.join("Aliens (1986)").as_path());
+    let matrix_file = dir.join("The Matrix (1999)").join("The Matrix (1999).strm");
+    std::fs::write(matrix_file.as_path(), "http://example.org/matrix.mp4").unwrap();
+    let aliens_file = dir.join("Aliens (1986)").join("Aliens (1986).strm");
+    std::fs::write(aliens_file.as_path(), "http://example.org/aliens.mp4").unwrap();
+    let mut config = config::default_config();
+    config.remove_orphaned = true;
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let mut processed: BTreeSet<String> = BTreeSet::new();
+    let _inserted = processed.insert(path_str(&matrix_file));
+    cleanup_orphaned(&logger, &config, &emby, &mut fs, &processed, &dir, "movie");
+    // The orphan is gone from disk...
+    let removed = std::fs::read_to_string(aliens_file.as_path());
+    match removed {
+        Err(_) => {}
+        Ok(_) => panic!("the orphaned file must be removed"),
+    }
+    // ...while the processed file survives...
+    let kept = std::fs::read_to_string(matrix_file.as_path()).unwrap();
+    if !kept.as_str().contains("http://example.org/matrix.mp4") {
+        panic!("the processed file must survive");
+    }
+    // ...and with it the folder that still holds a STRM, fresh cache view.
+    let mut fs2 = Fs::new();
+    let entries = fs2.entries(&dir);
+    let mut saw_aliens = false;
+    let mut saw_matrix = false;
+    let mut i = 0usize;
+    while i < entries.len() {
+        if entries[i].name.as_str() == "Aliens (1986)" {
+            saw_aliens = true;
+        }
+        if entries[i].name.as_str() == "The Matrix (1999)" {
+            saw_matrix = true;
+        }
+        i = i + 1;
+    }
+    if saw_aliens {
+        panic!("the emptied folder must be removed");
+    }
+    if !saw_matrix {
+        panic!("the folder that still holds a STRM must stay");
+    }
+    let lines = logger.lines();
+    let mut saw_found = false;
+    let mut saw_removed = false;
+    let mut saw_dir = false;
+    let mut j = 0usize;
+    while j < lines.len() {
+        if lines[j].as_str().contains("Found 1 orphaned movie STRM file(s) to remove") {
+            saw_found = true;
+        }
+        if lines[j].as_str().contains("Removed orphaned file:") {
+            saw_removed = true;
+        }
+        if lines[j].as_str().contains("Removing empty or orphaned directory:") {
+            saw_dir = true;
+        }
+        j = j + 1;
+    }
+    if !saw_found {
+        panic!("the orphan tally must be logged");
+    }
+    if !saw_removed {
+        panic!("each removal must be logged");
+    }
+    if !saw_dir {
+        panic!("the emptied folder must be logged");
+    }
+}
+
+#[test]
+fn cleanup_orphaned_refuses_when_too_many_files_are_missing() {
+    let dir = temp_dir("m3u-runner-cleanup-guard");
+    let mut i = 0usize;
+    while i < 60 {
+        let name = format!("file_{}.strm", i);
+        let path = dir.join(name.as_str());
+        std::fs::write(path.as_path(), "http://example.org/x.mp4").unwrap();
+        i = i + 1;
+    }
+    let mut config = config::default_config();
+    config.remove_orphaned = true;
+    config.max_orphan_percent = 10;
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let mut processed: BTreeSet<String> = BTreeSet::new();
+    let mut k = 0usize;
+    while k < 5 {
+        let name = format!("file_{}.strm", k);
+        let _inserted = processed.insert(path_str(&dir.join(name.as_str())));
+        k = k + 1;
+    }
+    cleanup_orphaned(&logger, &config, &emby, &mut fs, &processed, &dir, "movie");
+    // 55 of 60 missing is far above 10%: the guard must remove nothing.
+    let still_there = std::fs::read_to_string(dir.join("file_59.strm").as_path()).unwrap();
+    if !still_there.as_str().contains("http://example.org/x.mp4") {
+        panic!("the guard must protect the library from mass removal");
+    }
+    let lines = logger.lines();
+    let mut saw_guard = false;
+    let mut j = 0usize;
+    while j < lines.len() {
+        if lines[j].as_str().contains("55 of 60 movie STRM file(s) are missing") {
+            saw_guard = true;
+        }
+        if lines[j].as_str().contains("MAX_ORPHAN_PERCENT=10 allows") {
+            saw_guard = true;
+        }
+        j = j + 1;
+    }
+    if !saw_guard {
+        panic!("the orphan guard must warn and remove nothing");
     }
 }

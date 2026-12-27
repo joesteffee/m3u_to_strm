@@ -2,13 +2,13 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-27 13:22 (runner step 1b done: find_file_with_url + process_category,
-10/10 tests; suite 15/15 targets, 196 tests).
+Last updated: 2026-12-27 13:35 (runner step 1c done: cleanup_orphaned + cleanup_empty_dirs,
+13/13 tests; suite 15/15 targets, 199 tests).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (15/15 test targets, 196 tests, suite rerun uncached 2026-12-27 13:22)
+## Done (15/15 test targets, 199 tests, suite rerun uncached 2026-12-27 13:35)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 13, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
@@ -21,10 +21,11 @@ JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE)
 strm 12 (port of src/strm.rs: .strm destination + naming — plain name for the first version,
 `<title> [<id>].strm` once two versions of a title exist; id/name logic, dir creation, atomic
 write, literal prefix match).
-runner 10 (steps 1a+1b of the runner port: `Category`, `layout`, `CategoryReport`, `report` from
-src/runner.rs 219-278, plus `find_file_with_url` and `process_category` from 280-365;
-`BTreeSet<String>` path sets, `&Logger`-based report/warn, oracle fixtures "The Matrix (1999)" /
-"Severance S01E01" pinned; limit warning text checked against the oracle).
+runner 13 (steps 1a-1c of the runner port: `Category`, `layout`, `CategoryReport`, `report` from
+src/runner.rs 219-278, `find_file_with_url` + `process_category` from 280-365, `cleanup_orphaned` +
+`cleanup_empty_dirs` from 368-446; `BTreeSet<String>`/`Vec<String>` path sets, `&Logger`-based
+report/warn, oracle fixtures "The Matrix (1999)" / "Severance S01E01" pinned; limit warning and
+orphan-guard texts checked against the oracle).
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
@@ -43,8 +44,10 @@ written. Memory filled up, was lost, and the same files were read again. So:
       1-7 in the lib.rt header.
    b. DONE (2026-12-27): `find_file_with_url`, `process_category` (280-365), 10/10 tests;
       deviations 8-10 added (`&Vec<Item>`/`&Category`/`&mut BTreeSet<String>` params, index
-      loops, `opt_str` helper, lossy `path_str` join). Next: step c.
-   c. `cleanup_orphaned`, `cleanup_empty_dirs` (368-447). Use `policy::too_many_orphans`.
+      loops, `opt_str` helper, lossy `path_str` join).
+   c. DONE (2026-12-27): `cleanup_orphaned`, `cleanup_empty_dirs` (368-446), 13/13 tests;
+      deviation 11 added; `policy::too_many_orphans` guard tested with 55-of-60 missing at 10%.
+      Next: step d.
    d. `download` (49-95).
    e. `process`, `run_cycle` (43-46, 98-217). Skip `folders_for` and `Stats` (unused).
    f. Port the 21 tests in `tests/pipeline.rs`, a few per commit, against a mock server.
