@@ -2,13 +2,13 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-26 20:19 (strm port done, 12/12; suite 14/14 targets, 186 tests; details
-in handoff/HISTORY.md).
+Last updated: 2026-12-27 05:04 (runner step 1a done: Category/layout/CategoryReport/report,
+5/5 tests; suite 15/15 targets, 191 tests).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (14/14 test targets, 186 tests, suite rerun uncached 2026-12-26 20:19)
+## Done (15/15 test targets, 191 tests, suite rerun uncached 2026-12-27 05:04)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 13, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
@@ -21,6 +21,9 @@ JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE)
 strm 12 (port of src/strm.rs: .strm destination + naming — plain name for the first version,
 `<title> [<id>].strm` once two versions of a title exist; id/name logic, dir creation, atomic
 write, literal prefix match).
+runner 5 (step 1a of the runner port: `Category`, `layout`, `CategoryReport`, `report` from
+src/runner.rs 219-278; `BTreeSet<String>` path sets, `&Logger`-based report, oracle fixtures
+"The Matrix (1999)" / "Severance S01E01" pinned).
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
@@ -34,8 +37,9 @@ written. Memory filled up, was lost, and the same files were read again. So:
 - Write a file within your first 10 tool calls. Build and **commit after every step below**.
 
 1. runner, in `rattle/runner/` (`strm/BUILD.bazel` is the template), one step per commit:
-   a. BUILD + `Category`, `layout`, `CategoryReport`, `report` (runner.rs 219-278), with a test.
-      Use `BTreeSet<String>` for path sets. Only the order of refresh requests may differ.
+   a. DONE (2026-12-27): BUILD + `Category`, `layout`, `CategoryReport`, `report`
+      (runner.rs 219-278), 5/5 tests; `BTreeSet<String>` path sets as planned; deviations
+      1-7 in the lib.rt header. Next: step b.
    b. `find_file_with_url`, `process_category` (280-366).
    c. `cleanup_orphaned`, `cleanup_empty_dirs` (368-447). Use `policy::too_many_orphans`.
    d. `download` (49-95).
@@ -103,13 +107,13 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 
 ## Test commands
 
-- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby strm MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
+- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby strm runner MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 14 out of 14 tests: 14 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  → "Executed 15 out of 15 tests: 15 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
   config 14, playlist 13, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 15,
-  emby 16, strm 12).
+  emby 16, strm 12, runner 5).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple

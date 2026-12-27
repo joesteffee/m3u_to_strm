@@ -1,0 +1,199 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Port of the oracle's `src/runner.rs` (m3u_to_strm v2.2.0) — the run loop:
+//! download the playlist, process it into `.strm` files, notify Emby, and
+//! clean up what the playlist no longer has.
+//!
+//! This first step ports the category layout and reporting helpers
+//! (runner.rs 219-278): `Category`, `CategoryReport`, `report`, and
+//! `layout`. The processing, cleanup, download, and cycle functions follow
+//! in the steps listed in `handoff/STATUS.md`.
+//!
+//! Deviations from the oracle (behaviour is identical; only the spelling
+//! differs where Rattle's surface differs):
+//!
+//! 1. `report` takes a `&Logger` and calls `logger.info` instead of the
+//!    oracle's module-level `log::info`; the ported log crate is
+//!    instance-based (same convention as `strm::write`).
+//! 2. `CategoryReport::new_directories` is a `BTreeSet<String>`, not the
+//!    oracle's `BTreeSet<PathBuf>`: the ported `emby` client takes
+//!    `&Vec<String>` paths and the runner hands these sets straight to it.
+//!    Only the order of refresh requests may differ.
+//! 3. `Category` is passed by reference and `remaining_label` takes
+//!    `&self`: the oracle's `#[derive(Clone, Copy, PartialEq, Eq)]` is not
+//!    ported (Rattle derives are unverified here, as in `config`), and
+//!    matching a reference against unit variants is the pattern
+//!    `config::filtered_by_country` uses. Unit variants are constructed
+//!    fresh at each use.
+//! 4. `format!` uses positional `{}` arguments rather than the oracle's
+//!    inline `{label}` captures; the output bytes are identical.
+//! 5. `layout` builds the movie path with `PathBuf::from(folder.as_str())`
+//!    rather than `PathBuf::from(folder.clone())` (the `From<&str>` impl
+//!    copies, so no clone is needed) and joins the season folder with
+//!    `.join(season.as_str())`.
+//! 6. The oracle's `as_paths` helper (`BTreeSet<PathBuf>` to `Vec<&Path>`)
+//!    is not ported in this step: over `BTreeSet<String>` sets it is a
+//!    plain collect, and it lands with `process_category`, its only caller.
+//! 7. Tests compare paths by their lossy string form (`path_str`, as in
+//!    `strm`).
+
+use log::Logger;
+use naming::extract_season_episode;
+use naming::parse_movie_name;
+use naming::parse_series_name;
+use playlist::Item;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// Which kind of library entry an item belongs to (oracle: runner.rs
+/// 223-236). See deviation 3 for the missing derives.
+enum Category {
+    Movie,
+    Series,
+}
+
+impl Category {
+    fn remaining_label(&self) -> &'static str {
+        match self {
+            Category::Movie => "movie(s)",
+            Category::Series => "series episode(s)",
+        }
+    }
+}
+
+/// What one `process_category` pass achieved (oracle: runner.rs 238-244).
+/// All fields are owned, so no `Drop` derive is needed (as for `Config`).
+/// `new_directories` is a `BTreeSet<String>` here — deviation 2.
+struct CategoryReport {
+    added: usize,
+    updated: usize,
+    skipped_by_limit: usize,
+    new_directories: BTreeSet<String>,
+    limit_reached: bool,
+}
+
+/// Log the per-category tally (oracle: runner.rs 246-259), through the
+/// caller's `Logger` instead of the module-level `log::info` (deviation 1).
+fn report(logger: &Logger, report: &CategoryReport, label: &str) {
+    if report.added > 0 || report.updated > 0 {
+        logger.info(
+            format!("{}: {} added, {} updated", label, report.added, report.updated).as_str(),
+        );
+    }
+    if report.skipped_by_limit > 0 {
+        logger.info(
+            format!(
+                "{}: {} skipped due to processing limit",
+                label, report.skipped_by_limit
+            )
+            .as_str(),
+        );
+    }
+}
+
+/// Where an entry's STRM file lives, and what it is called (oracle:
+/// runner.rs 265-278). See deviation 5 for the path-building spelling.
+fn layout(category: &Category, item: &Item) -> (PathBuf, String) {
+    match category {
+        Category::Movie => {
+            let folder = parse_movie_name(item.tvg_name.as_str());
+            let path = PathBuf::from(folder.as_str());
+            (path, folder)
+        }
+        Category::Series => {
+            let folder = parse_series_name(item.tvg_name.as_str());
+            let (season, episode) = extract_season_episode(item.tvg_name.as_str());
+            let folder_path = PathBuf::from(folder);
+            let path = folder_path.join(season.as_str());
+            (path, episode)
+        }
+    }
+}
+
+#[cfg(test)]
+fn path_str(path: &PathBuf) -> String {
+    path.as_path().to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+fn sample_item(name: &str) -> Item {
+    Item {
+        tvg_name: String::from(name),
+        url: String::from("http://example.org/stream"),
+    }
+}
+
+#[test]
+fn a_movie_lands_in_a_folder_named_after_its_parsed_title() {
+    let category = Category::Movie;
+    let entry = sample_item("The Matrix (1999)");
+    let (dir, name) = layout(&category, &entry);
+    assert_eq!(path_str(&dir), "The Matrix (1999)");
+    assert_eq!(name.as_str(), "The Matrix (1999)");
+}
+
+#[test]
+fn a_series_episode_lands_under_its_season_folder() {
+    let category = Category::Series;
+    let entry = sample_item("Severance S01E01");
+    let (dir, name) = layout(&category, &entry);
+    assert_eq!(path_str(&dir), "Severance/Season 1");
+    assert_eq!(name.as_str(), "S01E01");
+}
+
+#[test]
+fn the_remaining_labels_match_the_oracle() {
+    let movie = Category::Movie;
+    let series = Category::Series;
+    assert_eq!(movie.remaining_label(), "movie(s)");
+    assert_eq!(series.remaining_label(), "series episode(s)");
+}
+
+#[test]
+fn the_report_logs_the_tally_and_the_processing_limit() {
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let _inserted = dirs.insert(String::from("Severance/Season 1"));
+    let rep = CategoryReport {
+        added: 2,
+        updated: 1,
+        skipped_by_limit: 3,
+        new_directories: dirs,
+        limit_reached: false,
+    };
+    report(&logger, &rep, "Movies");
+    let lines = logger.lines();
+    let mut saw_tally = false;
+    let mut saw_skipped = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains("Movies: 2 added, 1 updated") {
+            saw_tally = true;
+        }
+        if lines[i].as_str().contains("Movies: 3 skipped due to processing limit") {
+            saw_skipped = true;
+        }
+        i = i + 1;
+    }
+    assert!(saw_tally);
+    assert!(saw_skipped);
+}
+
+#[test]
+fn the_report_is_silent_when_a_category_did_nothing() {
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let rep = CategoryReport {
+        added: 0,
+        updated: 0,
+        skipped_by_limit: 0,
+        new_directories: BTreeSet::new(),
+        limit_reached: false,
+    };
+    report(&logger, &rep, "Series");
+    if logger.lines().len() != 0 {
+        panic!("a category that changed nothing must log nothing");
+    }
+}
