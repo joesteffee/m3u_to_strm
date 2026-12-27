@@ -2479,3 +2479,235 @@ fn an_incomplete_playlist_does_not_empty_the_library() {
         panic!("the library series must stay");
     }
 }
+
+#[test]
+fn emby_is_told_about_new_directories() {
+    let harness = Harness::new("emby_new_dirs", PLAYLIST, EMBY_HEALTHY);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass: {}", error),
+    }
+
+    let hits = harness.requests("POST", "/emby/Library/Refresh");
+    let mut refreshes: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < hits.len() {
+        let param = hits[i].query_param("Path");
+        let raw = match param {
+            Some(value) => value,
+            None => String::new(),
+        };
+        refreshes.push(percent_decode(raw.as_str()));
+        i = i + 1;
+    }
+    if refreshes.len() != 2 {
+        panic!("two directory refreshes expected, got {}", refreshes.len());
+    }
+    if refreshes[0].as_str() != "/mnt/media/movies/The Matrix (1999)" {
+        panic!("the movies directory must be refreshed first");
+    }
+    if refreshes[1].as_str() != "/mnt/media/series/Severance/Season 1" {
+        panic!("the series directory must be refreshed second");
+    }
+}
+
+#[test]
+fn emby_is_asked_to_refresh_an_item_whose_url_changed() {
+    let harness = Harness::new("emby_refresh_item", PLAYLIST, EMBY_HEALTHY);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+
+    let updated = replace_all(
+        PLAYLIST,
+        "movie/111/the-matrix.mkv",
+        "movie/999/new.mkv",
+    );
+    harness.set_playlist(updated.as_str());
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("second pass: {}", error),
+    }
+
+    let lookups = harness.requests("GET", "/emby/Items");
+    if lookups.len() != 1 {
+        panic!("one lookup for the changed item, got {}", lookups.len());
+    }
+    let path_param = lookups[0].query_param("Path");
+    match path_param {
+        Some(value) => {
+            let decoded = percent_decode(value.as_str());
+            if decoded.as_str()
+                != "/mnt/media/movies/The Matrix (1999)/The Matrix (1999).strm"
+            {
+                panic!("the lookup must target the changed file");
+            }
+        }
+        None => panic!("the lookup must carry a Path filter"),
+    }
+    // Emby only honours the Path filter with Recursive=true.
+    let recursive = lookups[0].query_param("Recursive");
+    match recursive {
+        Some(value) => {
+            if value.as_str() != "true" {
+                panic!("the lookup must set Recursive=true");
+            }
+        }
+        None => panic!("the lookup must set Recursive=true"),
+    }
+    if harness.requests("POST", "/emby/Items/4242/Refresh").len() != 1 {
+        panic!("the found item must be refreshed");
+    }
+}
+
+#[test]
+fn orphan_removal_deletes_the_emby_item_too() {
+    let mut harness = Harness::new("emby_orphan_delete", PLAYLIST, EMBY_HEALTHY);
+    harness.write(
+        "movies/Gone/Gone.strm",
+        "http://example.org/movie/9/gone.mkv",
+    );
+    harness.config.remove_orphaned = true;
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass: {}", error),
+    }
+
+    if harness.requests("DELETE", "/emby/Items/4242").len() != 1 {
+        panic!("the orphaned item must be deleted from Emby");
+    }
+    if !harness.logged("✅ Deleted 1 orphaned movie item(s) from Emby library") {
+        panic!("the Emby deletion must be logged");
+    }
+    if harness.exists("movies/Gone/Gone.strm") {
+        panic!("the orphan file must be removed");
+    }
+}
+
+#[test]
+fn emby_errors_do_not_stop_the_pass() {
+    let harness = Harness::new("emby_broken", PLAYLIST, EMBY_BROKEN);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("a failing Emby must not fail the pass: {}", error),
+    }
+    if !harness.exists(MOVIE_STRM) {
+        panic!("the movie STRM must still be written");
+    }
+    if !harness.exists(SERIES_STRM) {
+        panic!("the series STRM must still be written");
+    }
+    if !harness.exists(LIVE_M3U) {
+        panic!("the live TV playlist must still be written");
+    }
+}
+
+#[test]
+fn a_failed_download_reports_an_error_and_keeps_the_tree() {
+    let harness = Harness::new("failed_download", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    let before = harness.library();
+
+    harness.break_downloads();
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => panic!("a failing download must be reported"),
+        Err(error) => {
+            if !error.contains("500") {
+                panic!("unexpected error text: {}", error);
+            }
+        }
+    }
+    if !same_manifest(&before, &harness.library()) {
+        panic!("a failed download must not touch the tree");
+    }
+}
+
+#[test]
+fn a_missing_url_is_reported_before_any_work() {
+    let mut harness = Harness::new("missing_url", PLAYLIST, EMBY_OFF);
+    harness.config.m3u_url = None;
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => panic!("M3U_URL is required"),
+        Err(error) => {
+            if error.as_str() != "M3U_URL is not set" {
+                panic!("unexpected error: {}", error);
+            }
+        }
+    }
+    if !same_manifest(&BTreeSet::new(), &harness.library()) {
+        panic!("nothing must be written");
+    }
+}
+
+#[test]
+fn media_url_base_rewrites_every_generated_url() {
+    let mut harness = Harness::new("media_url_base", PLAYLIST, EMBY_OFF);
+    harness.config.media_url_base = Some(String::from("http://stable.example:8080"));
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+
+    if harness.read(MOVIE_STRM).as_str() != "http://stable.example:8080/movie/111/the-matrix.mkv" {
+        panic!("the movie url must be rewritten");
+    }
+    if harness.read(SERIES_STRM).as_str() != "http://stable.example:8080/series/222/s01e01.mkv" {
+        panic!("the series url must be rewritten");
+    }
+    let expected_live = "#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://stable.example:8080/live/333/cnn.ts";
+    if harness.read(LIVE_M3U).as_str() != expected_live {
+        panic!("the live TV urls must be rewritten");
+    }
+    // The cached download stays the untouched playlist; only generated files
+    // are rewritten.
+    if harness.read("playlist.m3u").as_str() != PLAYLIST {
+        panic!("the cached playlist must stay untouched");
+    }
+}
+
+#[test]
+fn media_url_base_updates_stale_files_in_place() {
+    let mut harness = Harness::new("media_url_base_stale", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    if harness.read(MOVIE_STRM).as_str() != MOVIE_URL {
+        panic!("the first pass must write the original url");
+    }
+
+    harness.config.media_url_base = Some(String::from("http://stable.example:8080"));
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("second pass: {}", error),
+    }
+
+    if harness.read(MOVIE_STRM).as_str() != "http://stable.example:8080/movie/111/the-matrix.mkv" {
+        panic!("the movie url must be rewritten in place");
+    }
+    let expected_live = "#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://stable.example:8080/live/333/cnn.ts";
+    if harness.read(LIVE_M3U).as_str() != expected_live {
+        panic!("the live TV urls must be rewritten in place");
+    }
+}
