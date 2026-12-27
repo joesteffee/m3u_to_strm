@@ -1392,3 +1392,821 @@ fn process_writes_the_live_tv_playlist() {
         panic!("the saved-live-TV debug line must be logged");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pipeline tests: a port of tests/pipeline.rs (the oracle's end-to-end pass)
+// driven through the same `run_cycle` the container's `main` uses, plus the
+// mock server from tests/support/mod.rs. One harness per test.
+//
+// Deviations from the oracle:
+//  - The server takes a fixed routing config (playlist body, download-broken
+//    flag, Emby mode code) instead of an arbitrary closure handler: Rattle
+//    closures with parameters are unproved, and the pipeline needs exactly
+//    this routing. The Emby mode is a `u8` constant (0 off, 1 healthy,
+//    2 broken) and the broken flag a `Mutex<bool>`, because derives and
+//    atomics are unproved here.
+//  - The accept loop is blocking and the server thread is never joined:
+//    tests run in their own processes (the http crate's precedent), and a
+//    detached thread blocked on `accept` dies with the process.
+//  - `Request::path`/`query_param`/`manifest` scan bytes with index loops
+//    instead of iterator adapters (deviation 6 pattern); `manifest`
+//    accumulates relative paths during the walk instead of `strip_prefix`.
+//  - `Harness::new` takes a unique directory name (the oracle's `TempDir`
+//    provides one); `run` passes the harness logger (deviation 1).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+use log::Level;
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
+use std::io::{Read, Write};
+#[cfg(test)]
+use std::net::{TcpListener, TcpStream};
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::thread;
+
+#[cfg(test)]
+const EMBY_OFF: u8 = 0;
+#[cfg(test)]
+const EMBY_HEALTHY: u8 = 1;
+#[cfg(test)]
+const EMBY_BROKEN: u8 = 2;
+
+#[cfg(test)]
+const PLAYLIST: &str = "#EXTM3U\n#EXTINF:-1 tvg-name=\"The Matrix (1999)\" group-title=\"Movies\",The Matrix\nhttp://example.org/movie/111/the-matrix.mkv\n#EXTINF:-1 tvg-name=\"Severance S01E01\" group-title=\"Series\",Severance\nhttp://example.org/series/222/s01e01.mkv\n#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://example.org/live/333/cnn.ts\n";
+#[cfg(test)]
+const MOVIE_STRM: &str = "movies/The Matrix (1999)/The Matrix (1999).strm";
+#[cfg(test)]
+const SERIES_STRM: &str = "series/Severance/Season 1/S01E01.strm";
+#[cfg(test)]
+const LIVE_M3U: &str = "livetv/livetv.m3u";
+#[cfg(test)]
+const MOVIE_URL: &str = "http://example.org/movie/111/the-matrix.mkv";
+
+/// One recorded request: the method and everything between it and `HTTP/1.1`.
+#[cfg(test)]
+struct Request {
+    method: String,
+    target: String,
+}
+
+#[cfg(test)]
+impl Request {
+    /// The path part, without any query string.
+    fn path(&self) -> String {
+        let mut out = String::new();
+        let bytes = self.target.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i] != b'?' {
+            out.push(bytes[i] as char);
+            i = i + 1;
+        }
+        out
+    }
+
+    /// One query-string parameter, split on `?`, `&` and `=`.
+    fn query_param(&self, wanted: &str) -> Option<String> {
+        let bytes = self.target.as_bytes();
+        let mut start = 0usize;
+        let mut has_query = false;
+        while start < bytes.len() {
+            if bytes[start] == b'?' {
+                has_query = true;
+                start = start + 1;
+                break;
+            }
+            start = start + 1;
+        }
+        if !has_query {
+            return None;
+        }
+        let mut i = start;
+        while i < bytes.len() {
+            let mut key = String::new();
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'=' && bytes[j] != b'&' {
+                key.push(bytes[j] as char);
+                j = j + 1;
+            }
+            if key.as_str() == wanted && j < bytes.len() && bytes[j] == b'=' {
+                let mut value = String::new();
+                j = j + 1;
+                while j < bytes.len() && bytes[j] != b'&' {
+                    value.push(bytes[j] as char);
+                    j = j + 1;
+                }
+                return Some(value);
+            }
+            while j < bytes.len() && bytes[j] != b'&' {
+                j = j + 1;
+            }
+            i = j + 1;
+        }
+        None
+    }
+}
+
+/// The server's routing state: what the playlist body is and whether
+/// downloads fail. Shared with the test thread through the `Arc`s.
+#[cfg(test)]
+struct ServerState {
+    body: Arc<Mutex<String>>,
+    downloads_broken: Arc<Mutex<bool>>,
+    mode: u8,
+}
+
+/// A run's mock server: serves the playlist and the Emby endpoints, records
+/// every request.
+#[cfg(test)]
+struct Server {
+    url: String,
+    hits: Arc<Mutex<Vec<Request>>>,
+}
+
+#[cfg(test)]
+impl Server {
+    fn start(state: ServerState) -> Server {
+        let mut listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => panic!("bind: {}", e),
+        };
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => panic!("local_addr: {}", e),
+        };
+        let hits: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let loop_hits = Arc::clone(&hits);
+        thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _peer)) => {
+                        let pair = match read_request(&mut stream) {
+                            Some(pair) => pair,
+                            None => continue,
+                        };
+                        let request = Request {
+                            method: pair.0,
+                            target: pair.1,
+                        };
+                        {
+                            let mut guard = loop_hits.lock().unwrap();
+                            let clone = Request {
+                                method: String::from(request.method.as_str()),
+                                target: String::from(request.target.as_str()),
+                            };
+                            guard.push(clone);
+                        }
+                        let _ = respond(&mut stream, &state, &request);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Server {
+            url: format!("http://127.0.0.1:{}", port),
+            hits,
+        }
+    }
+
+    fn hits(&self) -> Vec<Request> {
+        let guard = self.hits.lock().unwrap();
+        let mut out: Vec<Request> = Vec::new();
+        let mut i = 0usize;
+        while i < guard.len() {
+            out.push(Request {
+                method: String::from(guard[i].method.as_str()),
+                target: String::from(guard[i].target.as_str()),
+            });
+            i = i + 1;
+        }
+        out
+    }
+}
+
+/// Read one request: accumulate until the blank line, then take the first
+/// line's method and target.
+#[cfg(test)]
+fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut raw = String::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                raw.push(byte[0] as char);
+                let n = raw.len();
+                if n >= 4 {
+                    let b = raw.as_bytes();
+                    let c4 = b[n - 4];
+                    let c3 = b[n - 3];
+                    let c2 = b[n - 2];
+                    let c1 = b[n - 1];
+                    if (c4 == b'\r' && c3 == b'\n' && c2 == b'\r' && c1 == b'\n')
+                        || (c4 == b'\n' && c3 == b'\n')
+                    {
+                        break;
+                    }
+                }
+                if raw.len() > 65536 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let mut first = String::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        if bytes[i] != b'\r' {
+            first.push(bytes[i] as char);
+        }
+        i = i + 1;
+    }
+    let mut method = String::new();
+    let mut target = String::new();
+    let mut part = 0usize;
+    let mut j = 0usize;
+    while j < first.len() {
+        let c = first.as_bytes()[j];
+        if c == b' ' {
+            part = part + 1;
+            j = j + 1;
+            continue;
+        }
+        if part == 0 {
+            method.push(c as char);
+        } else if part == 1 {
+            target.push(c as char);
+        }
+        j = j + 1;
+    }
+    if method.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some((method, target))
+}
+
+/// Answer one request with the routing the pipeline needs.
+#[cfg(test)]
+fn respond(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    request: &Request,
+) -> std::io::Result<()> {
+    let path = request.path();
+    let (status, body): (u16, String) = if path.ends_with(".m3u") {
+        let broken = {
+            let guard = state.downloads_broken.lock().unwrap();
+            guard.clone()
+        };
+        if broken {
+            (500, String::from("provider unavailable"))
+        } else {
+            let guard = state.body.lock().unwrap();
+            (200, guard.clone())
+        }
+    } else {
+        let mode = state.mode;
+        if path.as_str() == "/emby/Items" && mode == EMBY_HEALTHY {
+            (200, String::from("{\"Items\":[{\"Id\":\"4242\"}]}"))
+        } else if mode == EMBY_HEALTHY {
+            (204, String::new())
+        } else if mode == EMBY_BROKEN {
+            (500, String::from("emby unavailable"))
+        } else {
+            (404, String::new())
+        }
+    };
+    let reason = if status == 200 {
+        "OK"
+    } else if status == 204 {
+        "No Content"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 500 {
+        "Internal Server Error"
+    } else {
+        "Response"
+    };
+    let response = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        reason,
+        body.len(),
+        body.as_str()
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
+}
+
+/// Every file below `dir`, as `prefix+name|contents`, collected into `out`.
+#[cfg(test)]
+fn manifest_into(out: &mut BTreeSet<String>, dir: &PathBuf, prefix: &str) {
+    let entries = match std::fs::read_dir(dir.as_path()) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(e) => e.path(),
+            Err(_) => continue,
+        };
+        let full = path_str(&path);
+        let name = last_segment(full.as_str());
+        if path.is_dir() {
+            let next = format!("{}{}/", prefix, name);
+            manifest_into(out, &path, next.as_str());
+        } else {
+            let body_outcome = std::fs::read_to_string(path.as_path());
+            let body = match body_outcome {
+                Ok(text) => text,
+                Err(_) => String::new(),
+            };
+            out.insert(format!("{}{}|{}", prefix, name, body));
+        }
+    }
+}
+
+/// The part of `full` after the last `/`.
+#[cfg(test)]
+fn last_segment(full: &str) -> String {
+    let bytes = full.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1] != b'/' {
+        start = start - 1;
+    }
+    let mut out = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        out.push(bytes[i] as char);
+        i = i + 1;
+    }
+    out
+}
+
+/// The set's contents in sorted order, for comparing two manifests.
+#[cfg(test)]
+fn sorted_vec(set: &BTreeSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut iter = set.iter();
+    loop {
+        match iter.next() {
+            Some(item) => out.push(item.clone()),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Replace every occurrence of `from` with `to`.
+#[cfg(test)]
+fn replace_all(haystack: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let bytes = haystack.as_bytes();
+    let fb = from.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched = fb.len() > 0 && i + fb.len() <= bytes.len();
+        if matched {
+            let mut j = 0usize;
+            while j < fb.len() {
+                if bytes[i + j] != fb[j] {
+                    matched = false;
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        if matched {
+            out.push_str(to);
+            i = i + fb.len();
+        } else {
+            out.push(bytes[i] as char);
+            i = i + 1;
+        }
+    }
+    out
+}
+
+/// One hex digit, or 0 for anything that is not one.
+#[cfg(test)]
+fn hex_value(byte: u8) -> u8 {
+    if byte >= b'0' && byte <= b'9' {
+        return byte - b'0';
+    }
+    if byte >= b'a' && byte <= b'f' {
+        return byte - b'a' + 10;
+    }
+    if byte >= b'A' && byte <= b'F' {
+        return byte - b'A' + 10;
+    }
+    0
+}
+
+/// Decodes the `%XX` and `+` escapes the Emby client emits in query strings.
+#[cfg(test)]
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hi = hex_value(bytes[index + 1]);
+            let lo = hex_value(bytes[index + 2]);
+            out.push(hi * 16 + lo);
+            index = index + 3;
+        } else if bytes[index] == b'+' {
+            out.push(b' ');
+            index = index + 1;
+        } else {
+            out.push(bytes[index]);
+            index = index + 1;
+        }
+    }
+    let decoded = String::from_utf8(out);
+    match decoded {
+        Ok(text) => text,
+        Err(_) => String::from("<invalid utf-8>"),
+    }
+}
+
+/// A run: temp directory, controllable playlist server, and log capture.
+#[cfg(test)]
+struct Harness {
+    root: PathBuf,
+    config: Config,
+    server: Server,
+    logger: Logger,
+    capture: Level,
+    body: Arc<Mutex<String>>,
+    downloads_broken: Arc<Mutex<bool>>,
+}
+
+#[cfg(test)]
+impl Harness {
+    /// `name` keeps every test's temp directory unique.
+    fn new(name: &str, playlist: &str, mode: u8) -> Harness {
+        let logger = Logger::new();
+        let capture = logger.start_capture();
+        let root = temp_dir(&format!("m3u-pipeline-{}", name));
+        let body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::from(playlist)));
+        let broken: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let state = ServerState {
+            body: Arc::clone(&body),
+            downloads_broken: Arc::clone(&broken),
+            mode: mode,
+        };
+        let server = Server::start(state);
+        let connected = mode != EMBY_OFF;
+        let mut config = config::default_config();
+        config.movies_dir = path_str(&root.join("movies"));
+        config.series_dir = path_str(&root.join("series"));
+        config.livetv_dir = path_str(&root.join("livetv"));
+        config.tmp_playlist = path_str(&root.join("playlist.m3u"));
+        config.m3u_url = Some(format!("{}/playlist.m3u", server.url.as_str()));
+        if connected {
+            config.emby_server_url = Some(server.url.clone());
+            config.emby_api_key = Some(String::from("test-key"));
+            config.emby_movies_path = Some(String::from("/mnt/media/movies"));
+            config.emby_series_path = Some(String::from("/mnt/media/series"));
+            config.emby_livetv_path = Some(String::from("/mnt/media/livetv"));
+        }
+        Harness {
+            root: root,
+            config: config,
+            server: server,
+            logger: logger,
+            capture: capture,
+            body: body,
+            downloads_broken: broken,
+        }
+    }
+
+    fn run(&self) -> Result<(), String> {
+        let emby = Emby::new(&self.config, &self.logger);
+        let mut fs = Fs::new();
+        run_cycle(&self.logger, &self.config, &emby, &mut fs)
+    }
+
+    /// Replaces the playlist the server serves on the next download.
+    fn set_playlist(&self, playlist: &str) {
+        let mut guard = self.body.lock().unwrap();
+        *guard = String::from(playlist);
+    }
+
+    fn break_downloads(&self) {
+        let mut guard = self.downloads_broken.lock().unwrap();
+        *guard = true;
+    }
+
+    /// Makes the cached playlist `hours` old, so the next pass re-downloads it.
+    fn age_playlist(&self, hours: u64) {
+        let tmp = PathBuf::from(self.config.tmp_playlist.as_str());
+        let file = match OpenOptions::new().append(true).open(tmp.as_path()) {
+            Ok(f) => f,
+            Err(e) => panic!("open cached playlist: {}", e),
+        };
+        let age = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(hours * 3600);
+        let _ = file.set_modified(age);
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.logger.lines()
+    }
+
+    /// Only keep log lines written from now on.
+    fn clear_log(&mut self) {
+        self.logger.clear_capture();
+    }
+
+    fn logged(&self, needle: &str) -> bool {
+        let lines = self.lines();
+        let mut i = 0usize;
+        while i < lines.len() {
+            if lines[i].as_str().contains(needle) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+
+    fn read(&self, relative: &str) -> String {
+        let outcome = std::fs::read_to_string(self.path(relative).as_path());
+        match outcome {
+            Ok(text) => text,
+            Err(error) => panic!("no file at {}: {}", relative, error),
+        }
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.path(relative);
+        // Create every parent directory of `relative`.
+        let bytes = relative.as_bytes();
+        let mut prefix = String::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' {
+                let parent = self.root.join(prefix.as_str());
+                let _ = std::fs::create_dir_all(parent.as_path());
+            }
+            prefix.push(bytes[i] as char);
+            i = i + 1;
+        }
+        std::fs::write(path.as_path(), contents).unwrap();
+    }
+
+    fn exists(&self, relative: &str) -> bool {
+        self.path(relative).exists()
+    }
+
+    fn downloads(&self) -> usize {
+        let all = self.server.hits();
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < all.len() {
+            if all[i].path().ends_with(".m3u") {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        count
+    }
+
+    fn requests(&self, method: &str, path: &str) -> Vec<Request> {
+        let all = self.server.hits();
+        let mut out: Vec<Request> = Vec::new();
+        let mut i = 0usize;
+        while i < all.len() {
+            if all[i].method.as_str() == method && all[i].path().as_str() == path {
+                out.push(Request {
+                    method: String::from(all[i].method.as_str()),
+                    target: String::from(all[i].target.as_str()),
+                });
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Every library file with its contents: the tree a media server would see.
+    fn library(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        let movies = PathBuf::from(self.config.movies_dir.as_str());
+        let series = PathBuf::from(self.config.series_dir.as_str());
+        let livetv = PathBuf::from(self.config.livetv_dir.as_str());
+        manifest_into(&mut out, &movies, "");
+        manifest_into(&mut out, &series, "");
+        manifest_into(&mut out, &livetv, "");
+        out
+    }
+}
+
+#[test]
+fn a_first_pass_writes_movies_series_and_live_tv() {
+    let harness = Harness::new("first_pass", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    if harness.read(MOVIE_STRM).as_str() != MOVIE_URL {
+        panic!("the movie STRM must hold the playlist url");
+    }
+    if harness.read(SERIES_STRM).as_str() != "http://example.org/series/222/s01e01.mkv" {
+        panic!("the series STRM must hold the playlist url");
+    }
+    let expected_live = "#EXTINF:-1 tvg-name=\"US| CNN\" group-title=\"News\",CNN\nhttp://example.org/live/333/cnn.ts";
+    if harness.read(LIVE_M3U).as_str() != expected_live {
+        panic!("the live TV playlist must match the oracle bytes");
+    }
+    if !harness.logged("Classified: 1 movies, 1 series, 1 live TV") {
+        panic!("the classification summary must be logged");
+    }
+    if !harness.logged("✅ Processing complete.") {
+        panic!("the completion line must be logged");
+    }
+}
+
+#[test]
+fn a_second_pass_changes_nothing() {
+    let mut harness = Harness::new("second_pass", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    let after_first = harness.library();
+
+    harness.clear_log();
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("second pass: {}", error),
+    }
+
+    let before = sorted_vec(&after_first);
+    let after = sorted_vec(&harness.library());
+    if before.len() != after.len() {
+        panic!("a repeat pass must be a no-op");
+    }
+    let mut same = true;
+    let mut i = 0usize;
+    while i < before.len() {
+        if before[i] != after[i] {
+            same = false;
+        }
+        i = i + 1;
+    }
+    if !same {
+        panic!("a repeat pass must be a no-op");
+    }
+    if harness.downloads() != 1 {
+        panic!("the cached playlist should be reused");
+    }
+    if harness.logged("Created new STRM file") {
+        panic!("a repeat pass must not create files");
+    }
+    if harness.logged("Updated STRM file") {
+        panic!("a repeat pass must not update files");
+    }
+}
+
+#[test]
+fn a_changed_url_updates_the_file_in_place() {
+    let harness = Harness::new("changed_url", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+
+    let updated = replace_all(
+        PLAYLIST,
+        "movie/111/the-matrix.mkv",
+        "movie/999/new.mkv",
+    );
+    harness.set_playlist(updated.as_str());
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("second pass: {}", error),
+    }
+
+    if harness.read(MOVIE_STRM).as_str() != "http://example.org/movie/999/new.mkv" {
+        panic!("the movie STRM must hold the new url");
+    }
+    if !harness.logged("Updated STRM file") {
+        panic!("the in-place update must be logged");
+    }
+    if harness.downloads() != 2 {
+        panic!("the stale cache must be redownloaded once");
+    }
+}
+
+#[test]
+fn a_fresh_cache_is_reused_and_a_stale_one_is_not() {
+    let harness = Harness::new("fresh_cache", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    if harness.downloads() != 1 {
+        panic!("the first pass must download once");
+    }
+
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("cached pass: {}", error),
+    }
+    if harness.downloads() != 1 {
+        panic!("the fresh cache must be reused");
+    }
+    if !harness.logged("ℹ️ Using cached playlist") {
+        panic!("the cache reuse must be logged");
+    }
+
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("stale pass: {}", error),
+    }
+    if harness.downloads() != 2 {
+        panic!("the stale cache must be redownloaded");
+    }
+    if !harness.logged("file is 9.0 hours old (cache: 8 hours)") {
+        panic!("the staleness reason must be logged");
+    }
+}
+
+#[test]
+fn the_playlist_cache_reports_why_it_redownloads() {
+    let mut harness = Harness::new("cache_reasons", PLAYLIST, EMBY_OFF);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("first pass: {}", error),
+    }
+    if !harness.logged("file does not exist") {
+        panic!("the missing-cache reason must be logged");
+    }
+
+    // An empty cached file is never trusted.
+    let tmp = harness.path("playlist.m3u");
+    std::fs::write(tmp.as_path(), "").unwrap();
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass after an empty cache: {}", error),
+    }
+    if !harness.logged("file is empty") {
+        panic!("the empty-cache reason must be logged");
+    }
+    if harness.downloads() != 2 {
+        panic!("the empty cache must be redownloaded");
+    }
+
+    // M3U_CACHE_HOURS decides whether an old file counts as fresh.
+    harness.config.m3u_cache_hours = 24;
+    harness.age_playlist(9);
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass with a 24 hour cache: {}", error),
+    }
+    if !harness.logged("Using cached playlist (age: 9.0 hours, cache: 24 hours)") {
+        panic!("the fresh-cache reason must be logged");
+    }
+    if harness.downloads() != 2 {
+        panic!("a 24 hour cache must accept a 9 hour old file");
+    }
+
+    harness.config.m3u_cache_hours = 1;
+    let outcome = harness.run();
+    match outcome {
+        Ok(()) => {}
+        Err(error) => panic!("pass with a 1 hour cache: {}", error),
+    }
+    if !harness.logged("file is 9.0 hours old (cache: 1 hours)") {
+        panic!("the staleness reason must be logged");
+    }
+    if harness.downloads() != 3 {
+        panic!("a 1 hour cache must reject a 9 hour old file");
+    }
+}

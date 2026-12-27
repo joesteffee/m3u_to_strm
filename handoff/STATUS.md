@@ -2,14 +2,14 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-27 14:36 (runner step 1e done: process + run_cycle,
-production port complete; playlist log_summary added; runner 20, suite
-15/15 targets, 208 tests).
+Last updated: 2026-12-27 15:23 (runner step 1f started: mock-server support +
+Harness ported, first 5 of 21 pipeline tests green; runner 25, suite 15/15
+targets, 213 tests).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (15/15 test targets, 208 tests, suite rerun uncached 2026-12-27 14:36)
+## Done (15/15 test targets, 213 tests, suite rerun uncached 2026-12-27 15:23)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 15, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
@@ -22,13 +22,15 @@ JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE)
 strm 12 (port of src/strm.rs: .strm destination + naming — plain name for the first version,
 `<title> [<id>].strm` once two versions of a title exist; id/name logic, dir creation, atomic
 write, literal prefix match).
-runner 20 (steps 1a-1e — production port COMPLETE: `Category`, `layout`, `CategoryReport`,
+runner 25 (steps 1a-1e — production port COMPLETE: `Category`, `layout`, `CategoryReport`,
 `report` from src/runner.rs 219-278, `find_file_with_url` + `process_category` from 280-365,
 `cleanup_orphaned` + `cleanup_empty_dirs` from 368-446, `download` from 49-95, `process` from
 98-220 + `run_cycle` from 43-46; `folders_for`/`Stats` skipped per plan; deviations 1-13 in the
 lib.rt header; `BTreeSet<String>`/`Vec<String>` path sets, `&Logger`-based report/warn, oracle
 fixtures "The Matrix (1999)" / "Severance S01E01" pinned; limit warning, orphan-guard, download,
-and full-pipeline texts checked against the oracle).
+and full-pipeline texts checked against the oracle) + 5 pipeline tests (step 1f: mock-server
+support + Harness ported into lib.rt; TcpListener thread, Arc<Mutex> state, set_modified cache
+aging all proved).
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
@@ -56,7 +58,8 @@ written. Memory filled up, was lost, and the same files were read again. So:
       added; `playlist::log_summary` + `join_strings` added to the playlist crate (15/15) since
       `process` needs the summary lines. Note: `parse` classifies by URL path (`/movie/`,
       `/series/`), not by name. Next: step f.
-   f. Port the 21 tests in `tests/pipeline.rs`, a few per commit, against a mock server.
+   f. IN PROGRESS (2026-12-27): 5 of 21 `tests/pipeline.rs` tests ported (mock-server support +
+      Harness in lib.rt), 25/25 runner. Next: cleanup/limit/country, then Emby-mode tests.
 2. app/main (`src/main.rs`): same flags, messages and exit codes; use `policy::next_wait`. Reject
    https URLs at startup with a clear error (http functions already do so when called).
 3. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
@@ -126,7 +129,7 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
   2>&1 | tail -6"'`
   → "Executed 15 out of 15 tests: 15 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
   config 14, playlist 15, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 15,
-  emby 16, strm 12, runner 20).
+  emby 16, strm 12, runner 25).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
