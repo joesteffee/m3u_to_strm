@@ -2,13 +2,13 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-27 05:04 (runner step 1a done: Category/layout/CategoryReport/report,
-5/5 tests; suite 15/15 targets, 191 tests).
+Last updated: 2026-12-27 13:22 (runner step 1b done: find_file_with_url + process_category,
+10/10 tests; suite 15/15 targets, 196 tests).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (15/15 test targets, 191 tests, suite rerun uncached 2026-12-27 05:04)
+## Done (15/15 test targets, 196 tests, suite rerun uncached 2026-12-27 13:22)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 13, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
@@ -21,9 +21,10 @@ JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE)
 strm 12 (port of src/strm.rs: .strm destination + naming — plain name for the first version,
 `<title> [<id>].strm` once two versions of a title exist; id/name logic, dir creation, atomic
 write, literal prefix match).
-runner 5 (step 1a of the runner port: `Category`, `layout`, `CategoryReport`, `report` from
-src/runner.rs 219-278; `BTreeSet<String>` path sets, `&Logger`-based report, oracle fixtures
-"The Matrix (1999)" / "Severance S01E01" pinned).
+runner 10 (steps 1a+1b of the runner port: `Category`, `layout`, `CategoryReport`, `report` from
+src/runner.rs 219-278, plus `find_file_with_url` and `process_category` from 280-365;
+`BTreeSet<String>` path sets, `&Logger`-based report/warn, oracle fixtures "The Matrix (1999)" /
+"Severance S01E01" pinned; limit warning text checked against the oracle).
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
@@ -39,8 +40,10 @@ written. Memory filled up, was lost, and the same files were read again. So:
 1. runner, in `rattle/runner/` (`strm/BUILD.bazel` is the template), one step per commit:
    a. DONE (2026-12-27): BUILD + `Category`, `layout`, `CategoryReport`, `report`
       (runner.rs 219-278), 5/5 tests; `BTreeSet<String>` path sets as planned; deviations
-      1-7 in the lib.rt header. Next: step b.
-   b. `find_file_with_url`, `process_category` (280-366).
+      1-7 in the lib.rt header.
+   b. DONE (2026-12-27): `find_file_with_url`, `process_category` (280-365), 10/10 tests;
+      deviations 8-10 added (`&Vec<Item>`/`&Category`/`&mut BTreeSet<String>` params, index
+      loops, `opt_str` helper, lossy `path_str` join). Next: step c.
    c. `cleanup_orphaned`, `cleanup_empty_dirs` (368-447). Use `policy::too_many_orphans`.
    d. `download` (49-95).
    e. `process`, `run_cycle` (43-46, 98-217). Skip `folders_for` and `Stats` (unused).
@@ -73,7 +76,8 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 ## Rattle notes
 
 - `panic!` arguments are format strings; `str` methods such as `eq_ignore_ascii_case` take
-  `&char`; a bare `-> &str` return needs `&'static str`.
+  `&char`; a bare `-> &str` return needs `&'static str`. `ghost` is a keyword — not a valid
+  variable name.
 - `read_dir` (fs/directory.rt:40) is a lazy iterator of `io::Result<DirEntry>`.
 - Run `bazel test` after each part, keep output short, and port the Rust tests first.
 - Tower has several bazel output folders: check that the test names in a log are ours.

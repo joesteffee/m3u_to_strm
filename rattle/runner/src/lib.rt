@@ -5,17 +5,19 @@
 //! download the playlist, process it into `.strm` files, notify Emby, and
 //! clean up what the playlist no longer has.
 //!
-//! This first step ports the category layout and reporting helpers
-//! (runner.rs 219-278): `Category`, `CategoryReport`, `report`, and
-//! `layout`. The processing, cleanup, download, and cycle functions follow
-//! in the steps listed in `handoff/STATUS.md`.
+//! Step 1a ported the category layout and reporting helpers (runner.rs
+//! 219-278): `Category`, `CategoryReport`, `report`, and `layout`. Step 1b
+//! adds `find_file_with_url` and `process_category` (runner.rs 280-365).
+//! Cleanup, download, and the cycle functions follow in the steps listed in
+//! `handoff/STATUS.md`.
 //!
 //! Deviations from the oracle (behaviour is identical; only the spelling
 //! differs where Rattle's surface differs):
 //!
 //! 1. `report` takes a `&Logger` and calls `logger.info` instead of the
 //!    oracle's module-level `log::info`; the ported log crate is
-//!    instance-based (same convention as `strm::write`).
+//!    instance-based. `process_category` threads `&Logger` the same way
+//!    and warns through it.
 //! 2. `CategoryReport::new_directories` is a `BTreeSet<String>`, not the
 //!    oracle's `BTreeSet<PathBuf>`: the ported `emby` client takes
 //!    `&Vec<String>` paths and the runner hands these sets straight to it.
@@ -33,18 +35,38 @@
 //!    copies, so no clone is needed) and joins the season folder with
 //!    `.join(season.as_str())`.
 //! 6. The oracle's `as_paths` helper (`BTreeSet<PathBuf>` to `Vec<&Path>`)
-//!    is not ported in this step: over `BTreeSet<String>` sets it is a
-//!    plain collect, and it lands with `process_category`, its only caller.
-//! 7. Tests compare paths by their lossy string form (`path_str`, as in
-//!    `strm`).
+//!    is not ported: `process_category` collects changed files as
+//!    `Vec<String>` (deviation 2) and hands them to
+//!    `emby.notify_all_updated` directly, so the ref-mapping is
+//!    unnecessary.
+//! 7. Paths compare by their lossy string form (`path_str`, as in
+//!    `strm`): the ported `PathBuf` has no `PartialEq` against `&Path`.
+//!    Tests use it, and `process_category` joins the layout's relative
+//!    directory through it (every name in the port is UTF-8 by
+//!    construction, so the round trip is the identity).
+//! 8. `process_category` takes `logger` first, `items: &Vec<Item>` (the
+//!    oracle's `&[Item]`), `processed: &mut BTreeSet<String>` (the
+//!    oracle's `&mut BTreeSet<PathBuf>`), and `category: &Category` (by
+//!    value in the oracle); the loop is an index `while` over the vec.
+//! 9. `find_file_with_url` takes `&PathBuf` (the oracle's `&Path`) and
+//!    walks `fs.entries` with an index loop instead of the oracle's
+//!    iterator chain.
+//! 10. `opt_str` (the same helper shape `emby` uses) turns the
+//!     `Option<String>` content id into the `Option<&str>` `strm::write`
+//!     wants, in place of the oracle's `as_deref`.
 
+use config::Config;
+use emby::Emby;
+use fsx::Fs;
 use log::Logger;
+use naming::extract_content_id;
 use naming::extract_season_episode;
 use naming::parse_movie_name;
 use naming::parse_series_name;
 use playlist::Item;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use strm::write;
 
 /// Which kind of library entry an item belongs to (oracle: runner.rs
 /// 223-236). See deviation 3 for the missing derives.
@@ -111,9 +133,158 @@ fn layout(category: &Category, item: &Item) -> (PathBuf, String) {
     }
 }
 
-#[cfg(test)]
+/// Lossy string form of a path. Every path in the port is built from UTF-8
+/// names, so this is the identity; tests and `process_category` use it
+/// (deviation 7).
 fn path_str(path: &PathBuf) -> String {
     path.as_path().to_string_lossy().into_owned()
+}
+
+/// `Some(&str)` for a `Some(String)`, `None` otherwise — the same helper
+/// shape `emby` uses, in place of the oracle's `as_deref` (deviation 10).
+fn opt_str(value: &Option<String>) -> Option<&str> {
+    match value {
+        Some(found) => Some(found.as_str()),
+        None => None,
+    }
+}
+
+/// The first `.strm` file in `directory` whose content is exactly `url`
+/// (oracle: runner.rs 356-365). See deviation 9 for the loop spelling.
+fn find_file_with_url(fs: &mut Fs, directory: &PathBuf, url: &str) -> Option<PathBuf> {
+    if !fs.is_dir(directory) {
+        return None;
+    }
+    let entries = fs.entries(directory);
+    let mut i = 0usize;
+    while i < entries.len() {
+        let entry = &entries[i];
+        if !entry.is_dir && entry.name.as_str().ends_with(".strm") {
+            let candidate = directory.join(entry.name.as_str());
+            let content = fs.read_stripped(&candidate);
+            let mut found = false;
+            match content {
+                Some(text) => {
+                    if text.as_str() == url {
+                        found = true;
+                    }
+                }
+                None => {}
+            }
+            if found {
+                return Some(candidate);
+            }
+        }
+        i = i + 1;
+    }
+    None
+}
+
+/// One category pass: write or update each item's STRM file, collect the
+/// directories that gained a file, and notify Emby about rewrites
+/// (oracle: runner.rs 280-354). See deviations 1, 2, 7, 8, 10.
+fn process_category(
+    logger: &Logger,
+    config: &Config,
+    emby: &Emby<'_>,
+    fs: &mut Fs,
+    items: &Vec<Item>,
+    items_processed: &mut usize,
+    processed: &mut BTreeSet<String>,
+    category: &Category,
+) -> Result<CategoryReport, String> {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut handled = 0usize;
+    let mut unchanged = 0usize;
+    let mut new_directories: BTreeSet<String> = BTreeSet::new();
+    let mut limit_reached = false;
+    let mut changed_files: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < items.len() {
+        let item = &items[i];
+        let (relative_dir, file_name) = layout(category, item);
+        let relative_text = path_str(&relative_dir);
+        let directory = match category {
+            Category::Movie => PathBuf::from(config.movies_dir.as_str()).join(relative_text.as_str()),
+            Category::Series => PathBuf::from(config.series_dir.as_str()).join(relative_text.as_str()),
+        };
+        let content_id = extract_content_id(item.url.as_str());
+
+        // Any STRM in the target folder already holding this exact URL means
+        // "nothing to do", whichever file it happens to live in.
+        let existing = find_file_with_url(fs, &directory, item.url.as_str());
+        let mut already_there = false;
+        match existing {
+            Some(existing_path) => {
+                unchanged = unchanged + 1;
+                let _inserted = processed.insert(path_str(&existing_path));
+                already_there = true;
+            }
+            None => {}
+        }
+
+        if !already_there {
+            if config.max_items_per_run > 0
+                && *items_processed >= config.max_items_per_run as usize
+            {
+                limit_reached = true;
+                logger.warning(
+                    format!(
+                        "⚠️ Item processing limit reached ({}). Skipping remaining {} {}",
+                        config.max_items_per_run,
+                        items.len() - handled - unchanged,
+                        category.remaining_label()
+                    )
+                    .as_str(),
+                );
+                break;
+            }
+
+            let outcome = write(
+                fs,
+                logger,
+                &directory,
+                file_name.as_str(),
+                item.url.as_str(),
+                opt_str(&content_id),
+            )?;
+            let _inserted = processed.insert(path_str(&outcome.path));
+            *items_processed = *items_processed + 1;
+            handled = handled + 1;
+
+            if outcome.is_new {
+                added = added + 1;
+                let parent = outcome.path.as_path().parent();
+                match parent {
+                    Some(parent_path) => {
+                        let parent_buf = parent_path.to_path_buf();
+                        let _inserted = new_directories.insert(path_str(&parent_buf));
+                    }
+                    None => {}
+                }
+            } else if outcome.url_changed {
+                updated = updated + 1;
+                changed_files.push(path_str(&outcome.path));
+            }
+        }
+        i = i + 1;
+    }
+
+    // Refresh every changed item in one parallel pass instead of a serial
+    // round trip each.
+    if !changed_files.is_empty() {
+        emby.notify_all_updated(&changed_files);
+    }
+
+    Ok(CategoryReport {
+        added: added,
+        updated: updated,
+        skipped_by_limit: items.len() - handled - unchanged,
+        new_directories: new_directories,
+        limit_reached: limit_reached,
+    })
 }
 
 #[cfg(test)]
@@ -122,6 +293,14 @@ fn sample_item(name: &str) -> Item {
         tvg_name: String::from(name),
         url: String::from("http://example.org/stream"),
     }
+}
+
+#[cfg(test)]
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.as_path());
+    dir
 }
 
 #[test]
@@ -195,5 +374,184 @@ fn the_report_is_silent_when_a_category_did_nothing() {
     report(&logger, &rep, "Series");
     if logger.lines().len() != 0 {
         panic!("a category that changed nothing must log nothing");
+    }
+}
+
+#[test]
+fn find_file_with_url_returns_the_strm_holding_the_url() {
+    let dir = temp_dir("m3u-runner-find");
+    let strm_path = dir.join("matrix.strm");
+    std::fs::write(strm_path.as_path(), "http://example.org/111.mp4").unwrap();
+    let notes_path = dir.join("notes.txt");
+    std::fs::write(notes_path.as_path(), "http://example.org/111.mp4").unwrap();
+    let mut fs = Fs::new();
+    let found = find_file_with_url(&mut fs, &dir, "http://example.org/111.mp4");
+    match found {
+        Some(path) => assert_eq!(path_str(&path), path_str(&strm_path)),
+        None => panic!("the .strm holding the url must be found"),
+    }
+    let other = find_file_with_url(&mut fs, &dir, "http://example.org/999.mp4");
+    match other {
+        None => {}
+        Some(_) => panic!("a different url must not match"),
+    }
+    let missing_dir = dir.join("ghost");
+    let absent = find_file_with_url(&mut fs, &missing_dir, "http://example.org/111.mp4");
+    match absent {
+        None => {}
+        Some(_) => panic!("a missing directory must give None"),
+    }
+}
+
+#[test]
+fn find_file_with_url_ignores_files_that_are_not_strm() {
+    let dir = temp_dir("m3u-runner-find-filter");
+    let notes_path = dir.join("notes.txt");
+    std::fs::write(notes_path.as_path(), "http://example.org/222.mp4").unwrap();
+    let mut fs = Fs::new();
+    let found = find_file_with_url(&mut fs, &dir, "http://example.org/222.mp4");
+    match found {
+        None => {}
+        Some(_) => panic!("only .strm files count"),
+    }
+}
+
+#[test]
+fn process_category_writes_a_new_movie_and_reports_it() {
+    let dir = temp_dir("m3u-runner-new");
+    let mut config = config::default_config();
+    config.movies_dir = path_str(&dir);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let mut items: Vec<Item> = Vec::new();
+    items.push(sample_item("The Matrix (1999)"));
+    let mut items_processed = 0usize;
+    let mut processed: BTreeSet<String> = BTreeSet::new();
+    let category = Category::Movie;
+    let rep = process_category(
+        &logger,
+        &config,
+        &emby,
+        &mut fs,
+        &items,
+        &mut items_processed,
+        &mut processed,
+        &category,
+    )
+    .unwrap();
+    assert_eq!(rep.added, 1);
+    assert_eq!(rep.updated, 0);
+    assert_eq!(rep.skipped_by_limit, 0);
+    if rep.limit_reached {
+        panic!("no limit is configured");
+    }
+    assert_eq!(items_processed, 1);
+    assert_eq!(processed.len(), 1);
+    assert_eq!(rep.new_directories.len(), 1);
+    let expected = dir
+        .join("The Matrix (1999)")
+        .join("The Matrix (1999).strm");
+    let text = std::fs::read_to_string(expected.as_path()).unwrap();
+    if !text.as_str().contains("http://example.org/stream") {
+        panic!("the written STRM must hold the item url");
+    }
+}
+
+#[test]
+fn process_category_counts_a_second_pass_with_the_same_url_unchanged() {
+    let dir = temp_dir("m3u-runner-unchanged");
+    let mut config = config::default_config();
+    config.movies_dir = path_str(&dir);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    let mut items: Vec<Item> = Vec::new();
+    items.push(sample_item("The Matrix (1999)"));
+    let mut items_processed = 0usize;
+    let mut processed: BTreeSet<String> = BTreeSet::new();
+    let category = Category::Movie;
+    let mut fs = Fs::new();
+    let first = process_category(
+        &logger,
+        &config,
+        &emby,
+        &mut fs,
+        &items,
+        &mut items_processed,
+        &mut processed,
+        &category,
+    )
+    .unwrap();
+    assert_eq!(first.added, 1);
+    // Fresh cache: the second pass must find the file on disk, not a stale
+    // listing (fsx caches directory listings per instance).
+    let mut fs2 = Fs::new();
+    let second = process_category(
+        &logger,
+        &config,
+        &emby,
+        &mut fs2,
+        &items,
+        &mut items_processed,
+        &mut processed,
+        &category,
+    )
+    .unwrap();
+    assert_eq!(second.added, 0);
+    assert_eq!(second.updated, 0);
+    assert_eq!(second.skipped_by_limit, 0);
+    if second.limit_reached {
+        panic!("no limit is configured");
+    }
+    // An unchanged item must not consume the processing budget.
+    assert_eq!(items_processed, 1);
+    assert_eq!(processed.len(), 1);
+    assert_eq!(second.new_directories.len(), 0);
+}
+
+#[test]
+fn process_category_stops_at_the_processing_limit() {
+    let dir = temp_dir("m3u-runner-limit");
+    let mut config = config::default_config();
+    config.movies_dir = path_str(&dir);
+    config.max_items_per_run = 1;
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let emby = Emby::new(&config, &logger);
+    let mut fs = Fs::new();
+    let mut items: Vec<Item> = Vec::new();
+    items.push(sample_item("The Matrix (1999)"));
+    items.push(sample_item("Aliens (1986)"));
+    let mut items_processed = 0usize;
+    let mut processed: BTreeSet<String> = BTreeSet::new();
+    let category = Category::Movie;
+    let rep = process_category(
+        &logger,
+        &config,
+        &emby,
+        &mut fs,
+        &items,
+        &mut items_processed,
+        &mut processed,
+        &category,
+    )
+    .unwrap();
+    assert_eq!(rep.added, 1);
+    if !rep.limit_reached {
+        panic!("the limit must stop the pass");
+    }
+    assert_eq!(rep.skipped_by_limit, 1);
+    assert_eq!(items_processed, 1);
+    let lines = logger.lines();
+    let mut saw_limit = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains("Item processing limit reached (1)") {
+            saw_limit = true;
+        }
+        i = i + 1;
+    }
+    if !saw_limit {
+        panic!("the limit warning must be logged");
     }
 }

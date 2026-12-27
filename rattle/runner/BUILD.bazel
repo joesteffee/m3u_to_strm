@@ -3,15 +3,20 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # Port of src/runner.rs (the Rust oracle, v2.2.0): the run loop that
 # downloads the playlist, writes STRM files, and cleans up what the
 # playlist no longer has. Grows in the steps listed in handoff/STATUS.md;
-# this step ports the category layout and reporting helpers
-# (runner.rs 219-278): Category, layout, CategoryReport, report.
+# step 1a ports the category layout and reporting helpers (runner.rs
+# 219-278), step 1b adds find_file_with_url and process_category
+# (runner.rs 280-365).
 rattle_library(
     name = "runner",
     deps = [
         "@rattle//library/std",
+        "//config",
+        "//emby",
+        "//fsx",
         "//log",
         "//naming",
         "//playlist",
+        "//strm",
     ],
 )
 
