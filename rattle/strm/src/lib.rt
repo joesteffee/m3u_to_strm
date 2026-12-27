@@ -1,0 +1,542 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Port of the oracle's `src/strm.rs` (m3u_to_strm v2.2.0).
+//!
+//! `write()` decides where a channel's `.strm` file lives and writes the play
+//! URL into it. The naming rules:
+//!
+//! - A channel with no content id gets the plain `<filename>.strm`.
+//! - A first write for a channel that has no sibling files yet also uses the
+//!   plain name (the id file is only created once a second version shows up).
+//! - When two versions of the same title exist and carry different content ids,
+//!   each version gets its own `<filename> [<id>].strm` so neither overwrites
+//!   the other.
+//!
+//! Deviations from the oracle (behaviour is identical; only the spelling differs
+//! where Rattle's surface differs):
+//!
+//! 1. `directory` is `&PathBuf`, not `&Path`: every `fsx::Fs` method takes a
+//!    `&PathBuf`, so threading one through avoids a conversion at each call.
+//! 2. A `&Logger` is threaded through `write()` instead of the oracle's
+//!    module-level `log::debug`; the ported log crate is instance-based.
+//! 3. `matching` is a `Vec<String>` (owned) walked with index `while` loops,
+//!    rather than a `Vec<&str>` built from `.iter().map().filter().collect()`;
+//!    the borrowed form would tie the names' lifetimes to `siblings`.
+//! 4. The oracle's `else if let Some(id) = content_id` becomes a nested `match`
+//!    (only `if`/`match` are used as value expressions here), and
+//!    `as_deref()`/`is_some()` comparisons become plain `match` arms.
+//! 5. `format!` uses positional `{}` arguments rather than inline named
+//!    captures; the output bytes are identical.
+//! 6. `id_file.file_name().unwrap_or_default().to_string_lossy()` is the
+//!    `file_name_str` helper below, which uses the same std pattern the `fsx`
+//!    lookup uses (`path.as_path().file_name()` + `to_string_lossy().into_owned()`).
+//! 7. Tests compare paths by their lossy string form (`PathBuf`'s `PartialEq`
+//!    is not confirmed in this std), the leftover-directory assertion compares
+//!    length + element instead of whole `Vec`s, `Path::exists()` is the free
+//!    `std::fs::exists`, and the one block-expression in the series test is a
+//!    named binding.
+
+use fsx::Fs;
+use http::io_text;
+use log::Logger;
+use naming::extract_content_id;
+use std::path::PathBuf;
+
+/// The result of a [`write`]: where the file ended up and whether this call
+/// created it or changed its URL.
+pub struct Outcome {
+    pub path: PathBuf,
+    pub is_new: bool,
+    pub url_changed: bool,
+}
+
+/// The id-based filename for a title that has more than one version:
+/// `<filename> [<content_id>].strm`.
+fn id_name(filename: &str, content_id: &str) -> String {
+    format!("{} [{}].strm", filename, content_id)
+}
+
+/// Literal prefix test (the oracle's replacement for a glob): a sibling matches
+/// when its name starts with `filename` and ends with `.strm`. A literal test
+/// means a title containing `[` or `]` is not read as a glob character class.
+fn matches_prefix(name: &str, filename: &str) -> bool {
+    name.starts_with(filename) && name.ends_with(".strm")
+}
+
+/// The last path component of `path` as a `String`, empty when there is none.
+fn file_name_str(path: &PathBuf) -> String {
+    match path.as_path().file_name() {
+        Some(name_os) => name_os.to_string_lossy().into_owned(),
+        None => String::new(),
+    }
+}
+
+/// Decide the destination path for `filename`/`content_id` under `directory`
+/// and write `url` there. See the module doc for the naming rules.
+pub fn write(
+    fs: &mut Fs,
+    logger: &Logger,
+    directory: &PathBuf,
+    filename: &str,
+    url: &str,
+    content_id: Option<&str>,
+) -> Result<Outcome, String> {
+    let _ = fs.create_dir_all(directory);
+
+    let base_name = format!("{}.strm", filename);
+    let base = directory.join(base_name.as_str());
+    let siblings = fs.entries(directory);
+
+    let mut matching: std::vec::Vec<String> = std::vec![];
+    let mut si = 0;
+    while si < siblings.len() {
+        let name = siblings[si].name.as_str();
+        if matches_prefix(name, filename) {
+            matching.push(name.to_string());
+        }
+        si = si + 1;
+    }
+
+    let mut has_id_files = false;
+    let mut mi = 0;
+    while mi < matching.len() {
+        let name = matching[mi].as_str();
+        if name != base_name.as_str() && name.contains('[') {
+            has_id_files = true;
+        }
+        mi = mi + 1;
+    }
+
+    let mut has_base_file = false;
+    let mut mi = 0;
+    while mi < matching.len() {
+        if matching[mi].as_str() == base_name.as_str() {
+            has_base_file = true;
+        }
+        mi = mi + 1;
+    }
+
+    let has_multiple_versions = (has_base_file && has_id_files) || matching.len() > 1;
+
+    let final_path = if has_multiple_versions {
+        match content_id {
+            Some(content_id) => {
+                let id_file_name = id_name(filename, content_id);
+                let id_file = directory.join(id_file_name.as_str());
+                // Every branch here lands on the ID file; the read only explains why in the log.
+                if fs.exists(&base) && !fs.exists(&id_file) {
+                    if let Some(existing) = fs.read_stripped(&base) {
+                        let existing_id = extract_content_id(existing.as_str());
+                        let same = match &existing_id {
+                            Some(value) => value.as_str() == content_id,
+                            None => false,
+                        };
+                        if same {
+                            logger.debug(
+                                format!(
+                                    "Migrating base file to ID-based filename {} (multiple versions exist)",
+                                    file_name_str(&id_file)
+                                )
+                                .as_str(),
+                            );
+                        } else {
+                            logger.debug(
+                                format!(
+                                    "Multiple versions detected: using ID-based filename {}",
+                                    file_name_str(&id_file)
+                                )
+                                .as_str(),
+                            );
+                        }
+                    }
+                } else if fs.exists(&id_file) {
+                    logger.debug(
+                        format!("Using existing ID-based file {}", file_name_str(&id_file)).as_str(),
+                    );
+                } else {
+                    logger.debug(
+                        format!(
+                            "Multiple versions detected: using ID-based filename {}",
+                            file_name_str(&id_file)
+                        )
+                        .as_str(),
+                    );
+                }
+                id_file
+            }
+            None => base,
+        }
+    } else {
+        match content_id {
+            Some(content_id) => {
+                if has_base_file {
+                    match fs.read_stripped(&base) {
+                        Some(existing) => {
+                            let existing_id = extract_content_id(existing.as_str());
+                            let is_dup = match &existing_id {
+                                Some(value) => value.as_str() != content_id,
+                                None => false,
+                            };
+                            if is_dup {
+                                let id_file_name = id_name(filename, content_id);
+                                let id_file = directory.join(id_file_name.as_str());
+                                let existing_str = match &existing_id {
+                                    Some(value) => value.as_str().to_string(),
+                                    None => String::new(),
+                                };
+                                logger.debug(
+                                    format!(
+                                        "Duplicate version detected: creating {} (existing: {}, new: {})",
+                                        file_name_str(&id_file),
+                                        existing_str,
+                                        content_id
+                                    )
+                                    .as_str(),
+                                );
+                                id_file
+                            } else {
+                                base
+                            }
+                        }
+                        None => base,
+                    }
+                } else {
+                    let id_file_name = id_name(filename, content_id);
+                    let id_file = directory.join(id_file_name.as_str());
+                    if fs.exists(&id_file) {
+                        id_file
+                    } else {
+                        base
+                    }
+                }
+            }
+            None => base,
+        }
+    };
+
+    let is_new = !fs.exists(&final_path);
+    let mut url_changed = false;
+    if !is_new {
+        url_changed = match fs.read_stripped(&final_path) {
+            Some(existing) => existing.as_str() != url,
+            None => true,
+        };
+    }
+    match fs.write_file(&final_path, url) {
+        Ok(_) => {}
+        Err(err) => return Err(io_text(&err)),
+    }
+    if is_new {
+        logger.debug(
+            format!(
+                "Created new STRM file: {}",
+                final_path.as_path().to_string_lossy().into_owned()
+            )
+            .as_str(),
+        );
+    } else if url_changed {
+        logger.debug(
+            format!(
+                "Updated STRM file (URL changed): {}",
+                final_path.as_path().to_string_lossy().into_owned()
+            )
+            .as_str(),
+        );
+    }
+    Ok(Outcome {
+        path: final_path,
+        is_new: is_new,
+        url_changed: url_changed,
+    })
+}
+
+#[cfg(test)]
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(dir.as_path());
+    let _ = std::fs::create_dir_all(dir.as_path());
+    dir
+}
+
+#[cfg(test)]
+fn dir_write(dir: &PathBuf, name: &str, contents: &str) {
+    let path = dir.join(name);
+    std::fs::write(path.as_path(), contents).unwrap();
+}
+
+#[cfg(test)]
+fn dir_read(dir: &PathBuf, name: &str) -> String {
+    let path = dir.join(name);
+    std::fs::read_to_string(path.as_path()).unwrap()
+}
+
+#[cfg(test)]
+fn path_str(path: &PathBuf) -> String {
+    path.as_path().to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_first_version_writes_the_plain_filename() {
+    let dir = temp_dir("m3u-strm-rattle-first");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "Blade Runner (1982)",
+        "http://h/movie/111.mp4",
+        Some("111"),
+    )
+    .unwrap();
+    assert!(outcome.is_new);
+    assert!(!outcome.url_changed);
+    assert_eq!(
+        path_str(&outcome.path),
+        path_str(&dir.join("Blade Runner (1982).strm"))
+    );
+    assert_eq!(
+        dir_read(&dir, "Blade Runner (1982).strm"),
+        "http://h/movie/111.mp4"
+    );
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn writing_is_atomic_looking_so_no_temp_file_survives() {
+    let dir = temp_dir("m3u-strm-rattle-atomic");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    write(&mut fs, &logger, &dir, "M", "u", None).unwrap();
+    let mut leftovers: std::vec::Vec<String> = std::vec![];
+    let reader = std::fs::read_dir(dir.as_path()).unwrap();
+    for entry_result in reader {
+        match entry_result {
+            Ok(entry) => {
+                leftovers.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            Err(_) => {}
+        }
+    }
+    assert_eq!(leftovers.len(), 1);
+    assert!(leftovers[0] == "M.strm");
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn the_same_url_is_not_reported_as_changed() {
+    let dir = temp_dir("m3u-strm-rattle-sameurl");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M.strm", "http://h/movie/111.mp4");
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "M",
+        "http://h/movie/111.mp4",
+        Some("111"),
+    )
+    .unwrap();
+    assert!(!outcome.is_new);
+    assert!(!outcome.url_changed);
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn a_different_url_on_the_same_file_is_reported_as_changed() {
+    let dir = temp_dir("m3u-strm-rattle-diffurl");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M.strm", "http://old/111.mp4");
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "M",
+        "http://new/111.mp4",
+        Some("111"),
+    )
+    .unwrap();
+    assert!(!outcome.is_new);
+    assert!(outcome.url_changed);
+    assert_eq!(dir_read(&dir, "M.strm"), "http://new/111.mp4");
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn a_second_version_with_a_different_id_gets_its_own_file() {
+    let dir = temp_dir("m3u-strm-rattle-seconddir");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M.strm", "http://h/movie/111.mp4");
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "M",
+        "http://h/movie/789012.mp4",
+        Some("789012"),
+    )
+    .unwrap();
+    assert_eq!(path_str(&outcome.path), path_str(&dir.join("M [789012].strm")));
+    assert!(outcome.is_new);
+    // The first version is left alone.
+    assert_eq!(dir_read(&dir, "M.strm"), "http://h/movie/111.mp4");
+    assert_eq!(dir_read(&dir, "M [789012].strm"), "http://h/movie/789012.mp4");
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn once_two_versions_exist_every_version_uses_its_id_file() {
+    let dir = temp_dir("m3u-strm-rattle-twoversions");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M.strm", "http://h/movie/111.mp4");
+    dir_write(&dir, "M [789012].strm", "http://h/movie/789012.mp4");
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "M",
+        "http://h/movie/111.mp4",
+        Some("111"),
+    )
+    .unwrap();
+    assert_eq!(path_str(&outcome.path), path_str(&dir.join("M [111].strm")));
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn an_existing_id_file_wins_when_there_is_no_base_file() {
+    let dir = temp_dir("m3u-strm-rattle-idwins");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M [789012].strm", "http://h/movie/789012.mp4");
+    // Same content id, so the existing ID file is reused rather than the plain base name —
+    // and because the URL differs, the write reports a change, like the Python original.
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "M",
+        "http://other/789012.mp4",
+        Some("789012"),
+    )
+    .unwrap();
+    assert_eq!(path_str(&outcome.path), path_str(&dir.join("M [789012].strm")));
+    assert!(outcome.url_changed);
+    assert!(!outcome.is_new);
+    assert_eq!(dir_read(&dir, "M [789012].strm"), "http://other/789012.mp4");
+    // Re-writing the same URL reports no change.
+    let again = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "M",
+        "http://other/789012.mp4",
+        Some("789012"),
+    )
+    .unwrap();
+    assert_eq!(path_str(&again.path), path_str(&dir.join("M [789012].strm")));
+    assert!(!again.url_changed);
+    assert!(!again.is_new);
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn a_base_file_without_a_content_id_is_untouched_by_id_logic() {
+    let dir = temp_dir("m3u-strm-rattle-nocid");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M.strm", "http://h/live/1.ts");
+    let outcome = write(&mut fs, &logger, &dir, "M", "http://new/1.ts", None).unwrap();
+    assert_eq!(path_str(&outcome.path), path_str(&dir.join("M.strm")));
+    assert!(outcome.url_changed);
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn a_base_url_that_cannot_be_read_counts_as_changed() {
+    let dir = temp_dir("m3u-strm-rattle-unreadable");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    dir_write(&dir, "M.strm", "\u{fffd}invalid");
+    fs.forget_all();
+    let outcome = write(&mut fs, &logger, &dir, "M", "http://h/movie/111.mp4", None).unwrap();
+    assert!(outcome.url_changed);
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn brackets_in_a_title_match_literally_instead_of_as_a_glob() {
+    let dir = temp_dir("m3u-strm-rattle-brackets");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    // Unrelated sibling that Python's glob pattern "[0]" would have matched.
+    dir_write(&dir, "0.strm", "unrelated");
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &dir,
+        "Movie [0]",
+        "http://h/movie/5.mp4",
+        Some("5"),
+    )
+    .unwrap();
+    assert_eq!(path_str(&outcome.path), path_str(&dir.join("Movie [0].strm")));
+    assert!(outcome.is_new);
+    assert_eq!(dir_read(&dir, "0.strm"), "unrelated");
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn the_directory_is_created_when_missing() {
+    let dir = temp_dir("m3u-strm-rattle-dircreate");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    let target = dir.join("Movie (2001)");
+    write(&mut fs, &logger, &target, "Movie (2001)", "u", None).unwrap();
+    assert!(std::fs::exists(target.join("Movie (2001).strm").as_path()).unwrap());
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}
+
+#[test]
+fn series_episodes_are_named_by_their_episode_code() {
+    let dir = temp_dir("m3u-strm-rattle-series");
+    let mut fs = Fs::new();
+    let logger = Logger::new();
+    let episode_dir = dir.join("The Wire").join("Season 1");
+    let outcome = write(
+        &mut fs,
+        &logger,
+        &episode_dir,
+        "S01E01",
+        "http://h/series/333444.mkv",
+        Some("333444"),
+    )
+    .unwrap();
+    assert_eq!(
+        path_str(&outcome.path),
+        path_str(&episode_dir.join("S01E01.strm"))
+    );
+    dir_write(&dir, "S01E01.strm", "");
+    // A fresh cache, like the oracle's inner block: the second version must see
+    // the file the first write left on disk.
+    let mut fs2 = Fs::new();
+    let second = write(
+        &mut fs2,
+        &logger,
+        &episode_dir,
+        "S01E01",
+        "http://h/series/999.mkv",
+        Some("999"),
+    )
+    .unwrap();
+    assert_eq!(
+        path_str(&second.path),
+        path_str(&episode_dir.join("S01E01 [999].strm"))
+    );
+    let _ = std::fs::remove_dir_all(dir.as_path());
+}

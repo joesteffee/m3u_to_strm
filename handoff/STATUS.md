@@ -2,13 +2,13 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-26 17:57 (emby client port done; reviewer had shortened this file —
-details in handoff/HISTORY.md).
+Last updated: 2026-12-26 20:19 (strm port done, 12/12; suite 14/14 targets, 186 tests; details
+in handoff/HISTORY.md).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (13/13 test targets, 174 tests, suite rerun uncached 2026-12-26 17:57)
+## Done (14/14 test targets, 186 tests, suite rerun uncached 2026-12-26 20:19)
 
 policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
 playlist 13, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
@@ -18,16 +18,19 @@ rejection, 21 MB streaming download, redirect chain, utf-8 rejection).
 emby 16 (Emby library client: item lookup by container path, per-item + library refresh, orphan
 cleanup, parallel notify/delete on `thread::scope` with an `AtomicUsize` work counter; hand-rolled
 JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE).
+strm 12 (port of src/strm.rs: .strm destination + naming — plain name for the first version,
+`<title> [<id>].strm` once two versions of a title exist; id/name logic, dir creation, atomic
+write, literal prefix match).
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
 
 ## Next (in order)
 
-1. strm. 2. runner. 3. app/main — includes the BRIEF's "reject https URLs at
+1. runner. 2. app/main — includes the BRIEF's "reject https URLs at
    startup" check (the engine-backed http functions already reject https with a clear error,
    wired and tested; the startup check belongs to the app entry point).
-4. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
+3. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
    same fixtures plus a large generated playlist. Output trees byte-identical; record time and
    memory for both. The proved cores copy each line, so check that large playlists stay fast.
 
@@ -87,13 +90,13 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 
 ## Test commands
 
-- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
+- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby strm MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
-  → "Executed 13 out of 13 tests: 13 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
+  → "Executed 14 out of 14 tests: 14 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
   config 14, playlist 13, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 15,
-  emby 16).
+  emby 16, strm 12).
   With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
   re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
   `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple

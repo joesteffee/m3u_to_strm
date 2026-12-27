@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Port of src/strm.rs (the Rust oracle, v2.2.0): decides where each channel's
+# .strm file lives (plain name for the first version, "<title> [<id>].strm"
+# once two versions of a title exist) and writes the play URL into it.
+rattle_library(
+    name = "strm",
+    deps = [
+        "@rattle//library/std",
+        "//fsx",
+        "//http",
+        "//log",
+        "//naming",
+    ],
+)
+
+rattle_test(
+    name = "strm_test",
+    size = "small",
+    crate = ":strm",
+)
