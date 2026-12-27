@@ -947,13 +947,19 @@ fn resolve_location_handles_all_three_forms() {
 // browser-like User-Agent on player_api.php calls).
 // ---------------------------------------------------------------------------
 
-/// Build the GET request head. Caller-supplied `extra` headers go first
-/// (the app passes User-Agent for Xtream API calls); the defaults fill in
-/// the rest. Duplicates of Accept/Connection in `extra` would be sent
-/// as-is — callers should pass User-Agent only.
+/// Build the GET request head (see `build_request_method`).
 fn build_request(prepared: &Prepared, extra: &Vec<Header>) -> String {
+    build_request_method(prepared, extra, "GET")
+}
+
+/// Build the request head for `method`. Caller-supplied `extra` headers go
+/// first (the app passes User-Agent and auth headers for the Emby client);
+/// the defaults fill in the rest. Duplicates of Accept/Connection in `extra`
+/// would be sent as-is — callers should pass User-Agent only.
+fn build_request_method(prepared: &Prepared, extra: &Vec<Header>, method: &str) -> String {
     let mut req = String::new();
-    req.push_str("GET ");
+    req.push_str(method);
+    req.push_str(" ");
     req.push_str(prepared.target.as_str());
     req.push_str(" HTTP/1.1\r\n");
     req.push_str("Host: ");
@@ -1232,6 +1238,20 @@ pub fn open_stream(
     timeout_secs: u64,
     extra: &Vec<Header>,
 ) -> Result<OpenStream, ClientError> {
+    open_stream_method(url, timeout_secs, "GET", extra)
+}
+
+/// `open_stream` with an explicit request method. Requests carry no body:
+/// `method` is one of "GET", "POST", "DELETE" — the Emby client needs POST
+/// (library refreshes) and DELETE (orphan cleanup) alongside GET (lookups).
+/// Like the oracle's ureq agent, a request with no body sends neither
+/// Content-Length nor Transfer-Encoding.
+pub fn open_stream_method(
+    url: &str,
+    timeout_secs: u64,
+    method: &str,
+    extra: &Vec<Header>,
+) -> Result<OpenStream, ClientError> {
     let prepared = match prepare(url) {
         Ok(p) => p,
         Err(e) => return Err(e),
@@ -1253,7 +1273,7 @@ pub fn open_stream(
         Ok(_) => {}
         Err(e) => return Err(ClientError::new(format!("{}", e))),
     }
-    let req = build_request(&prepared, extra);
+    let req = build_request_method(&prepared, extra, method);
     match stream.write_all(req.as_bytes()) {
         Ok(_) => {}
         Err(e) => return Err(ClientError::new(format!("{}", e))),
@@ -1446,6 +1466,105 @@ fn get_with_headers_sends_custom_user_agent() {
     }
     if !body_text.contains("GET /x HTTP/1.1") {
         panic!("request line missing: {}", body_text.as_str());
+    }
+}
+
+#[test]
+fn open_stream_method_sends_post_and_delete_request_lines() {
+    // The server echoes back the raw request bytes it received, so the test
+    // can assert on the request line that actually went over the wire. The
+    // Emby client needs POST and DELETE alongside the engine's own GET.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut served = 0usize;
+        while served < 2 {
+            match listener.accept() {
+                Ok((mut stream, _peer)) => {
+                    let mut buf = [0u8; 8192];
+                    let mut got: Vec<u8> = Vec::new();
+                    match stream.read(&mut buf) {
+                        Ok(n) => {
+                            let mut i = 0usize;
+                            while i < n {
+                                got.push(buf[i]);
+                                i = i + 1;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let mut head = String::new();
+                    head.push_str("HTTP/1.1 200 OK\r\nContent-Length: ");
+                    head.push_str(uint_to_string(got.len() as u64).as_str());
+                    head.push_str("\r\n\r\n");
+                    let mut out: Vec<u8> = Vec::new();
+                    let head_bytes = head.as_bytes();
+                    let mut i = 0usize;
+                    while i < head_bytes.len() {
+                        out.push(head_bytes[i]);
+                        i = i + 1;
+                    }
+                    let mut j = 0usize;
+                    while j < got.len() {
+                        out.push(got[j]);
+                        j = j + 1;
+                    }
+                    match stream.write_all(&out[..]) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    match stream.shutdown(Shutdown::Both) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => break,
+            }
+            served = served + 1;
+        }
+    });
+    let url = build_url(port, "/emby/Items/abc/Refresh");
+    let mut extra: Vec<Header> = Vec::new();
+    extra.push(Header {
+        name: String::from("X-Emby-Token"),
+        value: String::from("secret123"),
+    });
+
+    let post = open_stream_method(url.as_str(), 5, "POST", &extra);
+    let mut post_body: Vec<u8> = Vec::new();
+    match post {
+        Ok(mut stream) => match stream.pipe_to(&mut post_body) {
+            Ok(_) => {}
+            Err(e) => panic!("post pipe failed: {}", e.message()),
+        },
+        Err(e) => panic!("post failed: {}", e.message()),
+    }
+    let post_text = match String::from_utf8(post_body) {
+        Ok(s) => s,
+        Err(_) => panic!("echo is not valid utf-8"),
+    };
+    if !post_text.contains("POST /emby/Items/abc/Refresh HTTP/1.1") {
+        panic!("POST request line missing: {}", post_text.as_str());
+    }
+    if !post_text.contains("X-Emby-Token: secret123") {
+        panic!("token header missing: {}", post_text.as_str());
+    }
+
+    let delete = open_stream_method(url.as_str(), 5, "DELETE", &extra);
+    let mut del_body: Vec<u8> = Vec::new();
+    match delete {
+        Ok(mut stream) => match stream.pipe_to(&mut del_body) {
+            Ok(_) => {}
+            Err(e) => panic!("delete pipe failed: {}", e.message()),
+        },
+        Err(e) => panic!("delete failed: {}", e.message()),
+    }
+    let del_text = match String::from_utf8(del_body) {
+        Ok(s) => s,
+        Err(_) => panic!("echo is not valid utf-8"),
+    };
+    if !del_text.contains("DELETE /emby/Items/abc/Refresh HTTP/1.1") {
+        panic!("DELETE request line missing: {}", del_text.as_str());
     }
 }
 
