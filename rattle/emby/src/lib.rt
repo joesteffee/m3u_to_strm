@@ -1,0 +1,1288 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! # emby — Emby library client (port of `src/emby.rs`)
+//!
+//! The Emby half of the tool: item lookup by container path, per-item and
+//! library refreshes, orphan cleanup, and the parallel notification/delete
+//! helpers. The Rust oracle (v2.2.0) is the specification; every log wording,
+//! URL, and result shape is replayed here.
+//!
+//! Transport runs on the vendored `//httpclient` engine (the same one
+//! `//http` uses), reached through `open_stream_method` so GET/POST/DELETE all
+//! work. The engine sends no `Content-Length` or `Transfer-Encoding` for
+//! bodyless requests, matching ureq's `call()` byte-for-byte.
+//!
+//! Deviations from the oracle (all documented, none behaviour-changing for
+//! the shipped binary):
+//!
+//! 1. `Emby` holds `&Config` and `&Logger` for the lifetime `'a`; the oracle
+//!    clones its `Config`. Rattle's `Config` is not `Clone`, and `Logger` is
+//!    instance-based (Rattle has no static variables), so borrowing is the
+//!    only shape that works. Callers (future `runner`) keep `Config` and
+//!    `Logger` alive alongside the client.
+//! 2. `send` takes the method as `&str` (`"GET"`/`"POST"`/`"DELETE"`) instead
+//!    of the oracle's `Method` enum — the engine API takes `&str` directly.
+//! 3. No `with_agent`: the oracle's only use of it is letting tests point the
+//!    client at a local mock server. Here the tests do that through
+//!    `config.emby_server_url` instead (BRIEF: mock servers only).
+//! 4. An explicit `User-Agent: ureq/2.12.1` header reproduces ureq's default
+//!    user agent on the wire; the engine's own default is `iptv-proxy-rattle`.
+//! 5. 3xx responses are not followed (ureq follows redirects). Emby is a
+//!    direct-IP LAN service; no redirect has been observed, and following
+//!    would need the engine's redirect machinery for a code path the oracle
+//!    only reaches on a misbehaving server.
+//! 6. `run_in_parallel` returns results in completion order rather than
+//!    input order. The oracle keeps input order via indexed
+//!    `Vec<Option<R>>` slot writes; both call sites here
+//!    (`notify_all_updated`, `delete_all`) are order-insensitive — side
+//!    effects and a sum — and Rattle's scoped `spawn` requires `T: Send +
+//!    Drop`, so the indexed-slot shape is not portable as written.
+//! 7. The `parse` module rewrites the oracle's `matches!`, `.copied()`,
+//!    `.map()`, and `?`-on-Option uses as plain `match` expressions (those
+//!    idioms are unproven in this port), and `Scan` copies the body bytes
+//!    instead of slicing a `&str`. The scanning algorithm itself — including
+//!    the "malformed vs. missing" three-state contract — is verbatim.
+//! 8. `parent_dir` is hand-written (container paths are `&str` in this port;
+//!    std `Path` is not used). It matches std semantics for absolute file
+//!    paths, and the equivalence is pinned by a test.
+//! 9. The invalid-UTF-8 response wording is a fixed string; the oracle
+//!    formats ureq's error `Display`. The path is unreachable in production
+//!    (Emby answers with valid UTF-8 JSON) and no oracle test pins the text.
+//! 10. `transport_error_text` strips the engine's `httpclient: connect
+//!     failed: ` prefix so transport failures keep the oracle's bare-`io::Error`
+//!     log wording.
+
+use config::Config;
+use http::{query_string, TIMEOUT_SECONDS};
+use httpclient::{open_stream_method, Header};
+use log::{parallel_http_enabled, Logger};
+use paths::emby_path;
+use std::io::{Read, Write};
+
+/// Worker-pool size for the parallel Emby helpers (oracle `emby.rs:14`).
+pub const NETWORK_WORKERS: usize = 4;
+
+/// First-`len`-bytes check; the oracle's `str::starts_with` equivalent.
+fn has_prefix(text: &str, prefix: &str) -> bool {
+    let body = text.as_bytes();
+    let head = prefix.as_bytes();
+    if body.len() < head.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < head.len() {
+        if body[i] != head[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The oracle's `trim_end_matches('/')`.
+fn strip_trailing_slashes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut end = text.len();
+    while end > 0 && bytes[end - 1] == b'/' {
+        end = end - 1;
+    }
+    text[..end].to_string()
+}
+
+/// The engine prefixes connect failures with `httpclient: connect failed: `.
+/// The oracle's `error_text` renders the bare `io::Error` `Display` for
+/// transport errors, so the prefix is stripped to keep log wording identical.
+fn transport_error_text(message: &str) -> String {
+    let prefix = "httpclient: connect failed: ";
+    if has_prefix(message, prefix) {
+        return message[prefix.len()..].to_string();
+    }
+    message.to_string()
+}
+
+/// `Some(&str)` for a `Some(String)` config field, `None` otherwise.
+fn opt_str(value: &Option<String>) -> Option<&str> {
+    match value {
+        Some(found) => Some(found.as_str()),
+        None => None,
+    }
+}
+
+/// `Path::parent` for container paths, as `String`s. Matches std semantics
+/// for absolute file paths (tested); `None` only for `""` and `"/"`.
+fn parent_dir(path: &str) -> Option<String> {
+    if path.len() == 0 || path == "/" {
+        return None;
+    }
+    let trimmed = strip_trailing_slashes(path);
+    if trimmed.len() == 0 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut cut = 0usize;
+    let mut found = false;
+    let mut i = trimmed.len();
+    while i > 0 {
+        if bytes[i - 1] == b'/' {
+            cut = i - 1;
+            found = true;
+            break;
+        }
+        i = i - 1;
+    }
+    if !found {
+        // std: the parent of a bare filename with no directory is `Some("")`.
+        return Some(String::new());
+    }
+    if cut == 0 {
+        return Some(String::from("/"));
+    }
+    Some(trimmed[..cut].to_string())
+}
+
+/// Whether a missing/unreachable server should be retried; used to keep log
+/// noise down (oracle `emby.rs`).
+pub fn is_connection_failure(error: &str) -> bool {
+    error.contains("dns") || error.contains("Connection refused") || error.contains("timeout")
+}
+
+/// The Emby client. Holds borrowed `Config` and `Logger` (deviation 1).
+/// `#[derive(Drop)]` is required because the reference fields make the type
+/// linear (Rattle does not auto-drop structs holding references), and both
+/// production callers and tests let the client go out of scope.
+#[derive(Drop)]
+pub struct Emby<'a> {
+    config: &'a Config,
+    logger: &'a Logger,
+    base_url: String,
+    api_key: String,
+    enabled: bool,
+}
+
+impl<'a> Emby<'a> {
+    /// The oracle's `Emby::with_agent` minus the agent: the base URL is
+    /// `emby_server_url` with trailing slashes stripped, the API key defaults
+    /// to empty, and `enabled` is `config.emby_enabled()`.
+    pub fn new(config: &'a Config, logger: &'a Logger) -> Emby<'a> {
+        let base_url = match &config.emby_server_url {
+            Some(url) => strip_trailing_slashes(url.as_str()),
+            None => String::new(),
+        };
+        let api_key = match &config.emby_api_key {
+            Some(key) => key.clone(),
+            None => String::new(),
+        };
+        Emby {
+            config: config,
+            logger: logger,
+            base_url: base_url,
+            api_key: api_key,
+            enabled: config.emby_enabled(),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// `Config::emby_path` for this client's configured directories.
+    fn emby_path_of(&self, container_path: &str) -> String {
+        emby_path(
+            container_path,
+            self.config.movies_dir.as_str(),
+            self.config.series_dir.as_str(),
+            self.config.livetv_dir.as_str(),
+            opt_str(&self.config.emby_movies_path),
+            opt_str(&self.config.emby_series_path),
+            opt_str(&self.config.emby_livetv_path),
+        )
+    }
+
+    /// The oracle's `send`: one request, `X-Emby-Token` plus a ureq-parity
+    /// `User-Agent`; 4xx/5xx become `Err("HTTP {code}")`, transport errors
+    /// become the bare engine message, and the body must be valid UTF-8.
+    fn send(&self, method: &str, url: &str) -> Result<String, String> {
+        let mut extra: Vec<Header> = Vec::new();
+        extra.push(Header {
+            name: String::from("X-Emby-Token"),
+            value: self.api_key.clone(),
+        });
+        extra.push(Header {
+            name: String::from("User-Agent"),
+            value: String::from("ureq/2.12.1"),
+        });
+        let mut stream = match open_stream_method(url, TIMEOUT_SECONDS, method, &extra) {
+            Ok(opened) => opened,
+            Err(e) => return Err(transport_error_text(e.message())),
+        };
+        if stream.status >= 400 {
+            return Err(format!("HTTP {}", stream.status));
+        }
+        let mut body: Vec<u8> = Vec::new();
+        match stream.pipe_to(&mut body) {
+            Ok(_) => {}
+            Err(e) => return Err(format!("reading response failed: {}", e.message())),
+        }
+        match String::from_utf8(body) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(String::from("reading response failed: body is not valid UTF-8")),
+        }
+    }
+
+    /// Item ID of the library entry that matches this container path, if Emby
+    /// knows it.
+    pub fn item_id_by_path(&self, container_path: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let mapped = self.emby_path_of(container_path);
+        self.logger
+            .debug(
+                format!(
+                    "Looking up Emby item for path: {} (container: {})",
+                    mapped,
+                    container_path
+                )
+                .as_str(),
+            );
+        let url = format!(
+            "{}/emby/Items?{}",
+            self.base_url,
+            query_string(&[("Path", mapped.as_str()), ("Recursive", "true")])
+        );
+        match self.send("GET", url.as_str()) {
+            Ok(body) => match parse::first_item_id(body.as_str()) {
+                Some(parse::Parsed::Id(id)) => Some(id),
+                Some(parse::Parsed::Missing) => None,
+                None => {
+                    self.logger.warning(
+                        format!(
+                            "⚠️ Error finding Emby item for {}: response is not valid JSON",
+                            container_path
+                        )
+                        .as_str(),
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                self.logger
+                    .warning(
+                        format!("⚠️ Error finding Emby item for {}: {}", container_path, error)
+                            .as_str(),
+                    );
+                None
+            }
+        }
+    }
+
+    /// Ask Emby to re-scan one item. `update_type` only affects the log line.
+    pub fn refresh_item(&self, item_id: &str, update_type: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let url = format!(
+            "{}/emby/Items/{}/Refresh?{}",
+            self.base_url,
+            item_id,
+            query_string(&[
+                ("Recursive", "false"),
+                ("ImageRefreshMode", "FullRefresh"),
+                ("MetadataRefreshMode", "FullRefresh"),
+                ("ReplaceAllImages", "false"),
+                ("ReplaceAllMetadata", "false"),
+            ])
+        );
+        match self.send("POST", url.as_str()) {
+            Ok(_) => {
+                self.logger
+                    .info(
+                        format!("✅ Emby item {} refreshed ({})", item_id, update_type).as_str(),
+                    );
+                true
+            }
+            Err(error) => {
+                self.logger
+                    .warning(
+                        format!("⚠️ Error refreshing Emby item {}: {}", item_id, error).as_str(),
+                    );
+                false
+            }
+        }
+    }
+
+    /// Ask Emby to scan the library folder containing `container_path`.
+    pub fn refresh_library(&self, container_path: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let mapped = self.emby_path_of(container_path);
+        let shown = container_path;
+        self.logger.debug(
+            format!(
+                "Triggering Emby library refresh for path: {} (container: {})",
+                mapped,
+                shown
+            )
+            .as_str(),
+        );
+        let url = format!(
+            "{}/emby/Library/Refresh?{}",
+            self.base_url,
+            query_string(&[("Path", mapped.as_str()), ("Recursive", "true")])
+        );
+        match self.send("POST", url.as_str()) {
+            Ok(_) => {
+                self.logger.info(
+                    format!(
+                        "✅ Emby library refresh triggered for {} (will scan for new files)",
+                        shown
+                    )
+                    .as_str(),
+                );
+                true
+            }
+            Err(error) => {
+                self.logger.warning(
+                    format!(
+                        "⚠️ Error triggering Emby library refresh for {}: {}",
+                        shown, error
+                    )
+                    .as_str(),
+                );
+                false
+            }
+        }
+    }
+
+    /// Delete one item from the library.
+    pub fn delete_item(&self, item_id: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let url = format!("{}/emby/Items/{}", self.base_url, item_id);
+        match self.send("DELETE", url.as_str()) {
+            Ok(_) => {
+                self.logger
+                    .info(format!("✅ Emby item {} deleted from library", item_id).as_str());
+                true
+            }
+            Err(error) => {
+                self.logger
+                    .warning(format!("⚠️ Error deleting Emby item {}: {}", item_id, error).as_str());
+                false
+            }
+        }
+    }
+
+    /// A file whose URL changed: refresh the known item, or fall back to
+    /// scanning its folder.
+    pub fn notify_updated(&self, container_path: &str) {
+        let shown = container_path;
+        if !self.enabled {
+            self.logger
+                .debug(format!("Emby notification skipped (not configured) for {}", shown).as_str());
+            return;
+        }
+        match self.item_id_by_path(container_path) {
+            Some(item_id) => {
+                self.refresh_item(item_id.as_str(), "Update");
+            }
+            None => {
+                self.logger.warning(
+                    format!(
+                        "⚠️ Item not found in Emby for {}, triggering library refresh",
+                        shown
+                    )
+                    .as_str(),
+                );
+                let parent = match parent_dir(container_path) {
+                    Some(found) => found,
+                    None => String::from(container_path),
+                };
+                self.refresh_library(parent.as_str());
+            }
+        }
+    }
+
+    /// Refresh every changed directory in parallel: each call is a round trip
+    /// to Emby.
+    pub fn batch_refresh(&self, directories: &Vec<String>) {
+        if !self.enabled || directories.len() == 0 {
+            return;
+        }
+        let mut word = "directories";
+        if directories.len() == 1 {
+            word = "directory";
+        }
+        self.logger.info(
+            format!(
+                "Triggering Emby library refresh for {} {} with new files",
+                directories.len(),
+                word
+            )
+            .as_str(),
+        );
+        let mut i = 0usize;
+        while i < directories.len() {
+            self.refresh_library(directories[i].as_str());
+            i = i + 1;
+        }
+    }
+
+    /// Refresh every changed file in parallel.
+    pub fn notify_all_updated(&self, paths: &Vec<String>) {
+        run_in_parallel(paths, |path| self.notify_updated(path.as_str()));
+    }
+
+    /// Look up and delete each orphaned file, returning how many items Emby
+    /// recognised. The original counts a recognised item regardless of what
+    /// the DELETE call itself returned.
+    pub fn delete_all(&self, paths: &Vec<String>) -> usize {
+        let counts = run_in_parallel(paths, |path| {
+            match self.item_id_by_path(path.as_str()) {
+                Some(item_id) => {
+                    self.delete_item(item_id.as_str());
+                    1
+                }
+                None => {
+                    self.logger.debug(
+                        format!(
+                            "Item not found in Emby for {}, skipping Emby deletion",
+                            path.as_str()
+                        )
+                        .as_str(),
+                    );
+                    0
+                }
+            }
+        });
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < counts.len() {
+            total = total + counts[i];
+            i = i + 1;
+        }
+        total
+    }
+}
+
+/// Run `work` over `items` on a small pool of threads (oracle
+/// `emby::run_in_parallel`). Results come back in completion order, not
+/// input order (deviation 6); both call sites are order-insensitive.
+fn run_in_parallel<T, R, F>(items: &Vec<T>, work: F) -> Vec<R>
+where
+    T: Send + Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync + Unconditional + Drop,
+{
+    if items.len() < 2 || !parallel_http_enabled() {
+        let mut out: Vec<R> = Vec::new();
+        let mut i = 0usize;
+        while i < items.len() {
+            out.push(work(&items[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<R>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let mut limit = NETWORK_WORKERS;
+        if limit > items.len() {
+            limit = items.len();
+        }
+        let mut w = 0usize;
+        while w < limit {
+            let next_ref = &next;
+            let results_ref = &results;
+            let items_ref = items;
+            let work_ref = &work;
+            scope.spawn(move || loop {
+                let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if index >= items_ref.len() {
+                    break;
+                }
+                let result = work_ref(&items_ref[index]);
+                let mut guard = match results_ref.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.push(result);
+            });
+            w = w + 1;
+        }
+    });
+    match results.into_inner() {
+        Ok(v) => v,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing (port of the oracle's `emby::parse` module)
+// ---------------------------------------------------------------------------
+
+mod parse {
+    /// Three-state result of `first_item_id`: a found ID, valid JSON with no
+    /// usable item, or "this body was not JSON at all".
+    pub enum Parsed {
+        Id(String),
+        Missing,
+    }
+
+    /// Whitespace/terminator set for scalar values (the oracle's `matches!`).
+    fn is_scalar_end(value: u8) -> bool {
+        value == b','
+            || value == b'}'
+            || value == b']'
+            || value == b' '
+            || value == b'\n'
+            || value == b'\t'
+            || value == b'\r'
+    }
+
+    /// The oracle's `Parse` struct, minus lifetimes: the body is copied into
+    /// owned `String`/`Vec<u8>` so the scanner can stay `&mut self` (deviation
+    /// 7). The scanning algorithm itself is verbatim. `#[derive(Drop)]` is
+    /// required because Rattle user structs are linear (not implicitly
+    /// droppable) and the scanner returns early on every malformed path.
+    #[derive(Drop)]
+    struct Scan {
+        text: String,
+        bytes: Vec<u8>,
+        at: usize,
+    }
+
+    impl Scan {
+        fn new(text: &str) -> Scan {
+            let mut bytes: Vec<u8> = Vec::new();
+            let source = text.as_bytes();
+            let mut i = 0usize;
+            while i < source.len() {
+                bytes.push(source[i]);
+                i = i + 1;
+            }
+            Scan {
+                text: text.to_string(),
+                bytes: bytes,
+                at: 0,
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            if self.at < self.bytes.len() {
+                Some(self.bytes[self.at])
+            } else {
+                None
+            }
+        }
+
+        fn peek_is(&self, byte: u8) -> bool {
+            match self.peek() {
+                Some(value) => value == byte,
+                None => false,
+            }
+        }
+
+        fn skip_ws(&mut self) {
+            while self.peek_is(b' ')
+                || self.peek_is(b'\t')
+                || self.peek_is(b'\n')
+                || self.peek_is(b'\r')
+            {
+                self.at = self.at + 1;
+            }
+        }
+
+        fn take(&mut self, byte: u8) -> bool {
+            if self.peek_is(byte) {
+                self.at = self.at + 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Reads a quoted string. Returns the raw source span (not
+        /// JSON-unescaped), which is fine for keys and for the item IDs Emby
+        /// returns (hex GUIDs).
+        fn string(&mut self) -> Option<String> {
+            if !self.take(b'"') {
+                return None;
+            }
+            let start = self.at;
+            loop {
+                match self.peek() {
+                    Some(value) => {
+                        if value == b'"' {
+                            let text = self.text.as_str();
+                            let found = text[start..self.at].to_string();
+                            self.at = self.at + 1;
+                            return Some(found);
+                        }
+                        if value == b'\\' {
+                            self.at = self.at + 2;
+                        } else {
+                            self.at = self.at + 1;
+                        }
+                    }
+                    None => return None,
+                }
+            }
+        }
+
+        /// Skips any JSON value. Objects are `key: value` pairs and arrays are
+        /// bare values; skipping both in one loop would stop at the `:` of
+        /// every object member and reject the whole document.
+        fn skip_value(&mut self) -> bool {
+            self.skip_ws();
+            match self.peek() {
+                Some(value) => {
+                    if value == b'"' {
+                        return match self.string() {
+                            Some(_) => true,
+                            None => false,
+                        };
+                    }
+                    if value == b'{' {
+                        self.at = self.at + 1;
+                        self.skip_ws();
+                        if self.take(b'}') {
+                            return true;
+                        }
+                        loop {
+                            self.skip_ws();
+                            match self.string() {
+                                Some(_) => {}
+                                None => return false,
+                            }
+                            self.skip_ws();
+                            if !self.take(b':') {
+                                return false;
+                            }
+                            if !self.skip_value() {
+                                return false;
+                            }
+                            self.skip_ws();
+                            if self.take(b',') {
+                                continue;
+                            }
+                            return self.take(b'}');
+                        }
+                    }
+                    if value == b'[' {
+                        self.at = self.at + 1;
+                        self.skip_ws();
+                        if self.take(b']') {
+                            return true;
+                        }
+                        loop {
+                            if !self.skip_value() {
+                                return false;
+                            }
+                            self.skip_ws();
+                            if self.take(b',') {
+                                continue;
+                            }
+                            return self.take(b']');
+                        }
+                    }
+                    // Scalars run until a terminator; EOF mid-scalar is an
+                    // error (the oracle's `?` propagates it).
+                    let start = self.at;
+                    loop {
+                        match self.peek() {
+                            Some(value) => {
+                                if is_scalar_end(value) {
+                                    break;
+                                }
+                                self.at = self.at + 1;
+                            }
+                            None => return false,
+                        }
+                    }
+                    if self.at == start {
+                        return false;
+                    }
+                    return true;
+                }
+                None => false,
+            }
+        }
+
+        /// Walks an object looking for `wanted`, returning its scalar value as
+        /// text. `Some(None)` = object walked fully without the key;
+        /// `None` = malformed.
+        fn scalar_at(&mut self, wanted: &str) -> Option<Option<String>> {
+            self.skip_ws();
+            if !self.take(b'{') {
+                return None;
+            }
+            self.skip_ws();
+            if self.peek_is(b'}') {
+                self.at = self.at + 1;
+                return Some(None);
+            }
+            loop {
+                self.skip_ws();
+                let key = match self.string() {
+                    Some(found) => found,
+                    None => return None,
+                };
+                self.skip_ws();
+                if !self.take(b':') {
+                    return None;
+                }
+                self.skip_ws();
+                if key == wanted {
+                    let value = match self.scalar() {
+                        Some(found) => found,
+                        None => return None,
+                    };
+                    return Some(Some(value));
+                }
+                if !self.skip_value() {
+                    return None;
+                }
+                self.skip_ws();
+                if self.take(b',') {
+                    continue;
+                }
+                if !self.take(b'}') {
+                    return None;
+                }
+                return Some(None);
+            }
+        }
+
+        fn scalar(&mut self) -> Option<String> {
+            match self.peek() {
+                Some(value) => {
+                    if value == b'"' {
+                        return self.string();
+                    }
+                    let start = self.at;
+                    loop {
+                        match self.peek() {
+                            Some(peeked) => {
+                                if is_scalar_end(peeked) {
+                                    break;
+                                }
+                                self.at = self.at + 1;
+                            }
+                            None => return None,
+                        }
+                    }
+                    if self.at == start {
+                        return None;
+                    }
+                    let text = self.text.as_str();
+                    return Some(text[start..self.at].to_string());
+                }
+                None => None,
+            }
+        }
+    }
+
+    /// `Some(None)` means valid JSON with no usable item; `None` means the
+    /// body was not JSON. Verbatim port of the oracle's `first_item_id`.
+    pub fn first_item_id(body: &str) -> Option<Parsed> {
+        let mut scan = Scan::new(body);
+        scan.skip_ws();
+        if !scan.take(b'{') {
+            return None;
+        }
+        scan.skip_ws();
+        if scan.peek_is(b'}') {
+            return Some(Parsed::Missing);
+        }
+        loop {
+            scan.skip_ws();
+            let key = match scan.string() {
+                Some(found) => found,
+                None => return None,
+            };
+            scan.skip_ws();
+            if !scan.take(b':') {
+                return None;
+            }
+            scan.skip_ws();
+            if key == "Items" {
+                if !scan.take(b'[') {
+                    return None;
+                }
+                scan.skip_ws();
+                if !scan.peek_is(b'{') {
+                    return Some(Parsed::Missing);
+                }
+                let found = match scan.scalar_at("Id") {
+                    Some(inner) => inner,
+                    None => return None,
+                };
+                return match found {
+                    Some(id) => Some(Parsed::Id(id)),
+                    None => Some(Parsed::Missing),
+                };
+            }
+            if !scan.skip_value() {
+                return None;
+            }
+            scan.skip_ws();
+            if scan.take(b',') {
+                continue;
+            }
+            return Some(Parsed::Missing);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — `bazel test //emby:emby_test`
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+fn parsed(body: &str) -> Option<Option<String>> {
+    match parse::first_item_id(body) {
+        Some(parse::Parsed::Id(id)) => Some(Some(id)),
+        Some(parse::Parsed::Missing) => Some(None),
+        None => None,
+    }
+}
+
+#[test]
+fn reads_the_first_item_id() {
+    assert_eq!(
+        parsed("{\"Items\":[{\"Id\":\"42\",\"Name\":\"X\"},{\"Id\":\"43\"}],\"TotalRecordCount\":2}"),
+        Some(Some(String::from("42")))
+    );
+}
+
+#[test]
+fn an_empty_or_absent_items_list_is_not_an_error() {
+    assert_eq!(parsed("{\"Items\":[]}"), Some(None));
+    assert_eq!(parsed("{\"TotalRecordCount\":0}"), Some(None));
+    assert_eq!(parsed("{}"), Some(None));
+}
+
+#[test]
+fn malformed_bodies_are_reported_as_errors() {
+    assert_eq!(parsed("<html>500</html>"), None);
+    assert_eq!(parsed(""), None);
+    assert_eq!(parsed("{\"Items\":\"nope\"}"), None);
+}
+
+#[test]
+fn sibling_keys_and_nested_objects_do_not_confuse_the_lookup() {
+    // An "Id" nested inside another value must not be mistaken for the item id.
+    assert_eq!(
+        parsed("{\"Total\":5,\"Items\":[{\"Name\":\"M\",\"ProviderIds\":{\"Id\":\"bad\"},\"Id\":\"good\"}]}"),
+        Some(Some(String::from("good")))
+    );
+    // A string value mentioning "Items" must not be treated as the array.
+    assert_eq!(
+        parsed("{\"Note\":\"Items: []\",\"Items\":[{\"Id\":\"7\"}]}"),
+        Some(Some(String::from("7")))
+    );
+    assert_eq!(parsed("{\"Items\":[{\"ProviderIds\":{\"Id\":\"inner\"}}]}"), Some(None));
+}
+
+#[test]
+fn escaped_quotes_inside_strings_are_skipped() {
+    assert_eq!(
+        parsed("{\"Note\":\"a \\\" char\",\"Items\":[{\"Id\":\"9\"}]}"),
+        Some(Some(String::from("9")))
+    );
+}
+
+#[test]
+fn parent_dir_matches_std_semantics() {
+    assert!(parent_dir("/data/media/movies/x.mp4") == Some(String::from("/data/media/movies")));
+    assert!(parent_dir("/a/b") == Some(String::from("/a")));
+    assert!(parent_dir("/a") == Some(String::from("/")));
+    assert!(parent_dir("foo.txt") == Some(String::new()));
+    assert!(parent_dir("/") == None);
+    assert!(parent_dir("") == None);
+    assert!(parent_dir("/a/b/") == Some(String::from("/a")));
+}
+
+#[test]
+fn is_connection_failure_recognizes_transport_errors() {
+    assert!(is_connection_failure("Connection refused (os error 111)"));
+    assert!(is_connection_failure("dns lookup failed"));
+    assert!(is_connection_failure("connect timeout after 10s"));
+    assert!(!is_connection_failure("HTTP 500"));
+    assert!(!is_connection_failure("reading response failed: bad json"));
+}
+
+#[test]
+fn run_in_parallel_produces_every_result() {
+    let mut items: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < 12 {
+        items.push(i);
+        i = i + 1;
+    }
+    let out = run_in_parallel(&items, |value| *value * *value);
+    assert!(out.len() == items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let want = items[i] * items[i];
+        let mut found = false;
+        let mut j = 0usize;
+        while j < out.len() {
+            if out[j] == want {
+                found = true;
+                break;
+            }
+            j = j + 1;
+        }
+        assert!(found);
+        i = i + 1;
+    }
+}
+
+/// A mock HTTP response: status line, `Connection: close`, blank line, body.
+/// The engine reads the body to EOF, so no `Content-Length` is needed.
+#[cfg(test)]
+fn mock_response(status_line: &str, body: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let head = format!("{}\r\nConnection: close\r\n\r\n", status_line);
+    let head_bytes = head.as_bytes();
+    let mut i = 0usize;
+    while i < head_bytes.len() {
+        out.push(head_bytes[i]);
+        i = i + 1;
+    }
+    let body_bytes = body.as_bytes();
+    let mut j = 0usize;
+    while j < body_bytes.len() {
+        out.push(body_bytes[j]);
+        j = j + 1;
+    }
+    out
+}
+
+/// Detached mock Emby server: routes GET by `items_json`, answers POST with
+/// 200 `{}` and DELETE with 204. Serves `accepts` connections, then ends.
+#[cfg(test)]
+fn spawn_mock_server(items_json: String, accepts: usize) -> u16 {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => panic!("bind: {}", e),
+    };
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => panic!("local_addr: {}", e),
+    };
+    std::thread::spawn(move || {
+        let mut served = 0usize;
+        while served < accepts {
+            match listener.accept() {
+                Ok((mut stream, _peer)) => {
+                    let mut buf = [0u8; 8192];
+                    let mut got: Vec<u8> = Vec::new();
+                    match stream.read(&mut buf) {
+                        Ok(n) => {
+                            let mut i = 0usize;
+                            while i < n {
+                                got.push(buf[i]);
+                                i = i + 1;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let request = match String::from_utf8(got) {
+                        Ok(text) => text,
+                        Err(_) => String::new(),
+                    };
+                    let response = if has_prefix(request.as_str(), "DELETE") {
+                        mock_response("HTTP/1.1 204 No Content", "")
+                    } else if has_prefix(request.as_str(), "POST") {
+                        mock_response("HTTP/1.1 200 OK", "{}")
+                    } else {
+                        mock_response("HTTP/1.1 200 OK", items_json.as_str())
+                    };
+                    match stream.write_all(&response[..]) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    match stream.shutdown(std::net::Shutdown::Both) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => break,
+            }
+            served = served + 1;
+        }
+    });
+    port
+}
+
+#[cfg(test)]
+fn mock_config(port: u16) -> Config {
+    let mut config = config::default_config();
+    config.emby_server_url = Some(format!("http://127.0.0.1:{}", port));
+    config.emby_api_key = Some(String::from("test-key"));
+    config
+}
+
+#[test]
+fn item_id_by_path_finds_the_first_item() {
+    let port = spawn_mock_server(String::from("{\"Items\":[{\"Id\":\"42\",\"Name\":\"X\"}]}"), 1);
+    let config = mock_config(port);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    let found = emby.item_id_by_path("/data/movies/x.mp4");
+    match found {
+        Some(id) => assert!(id == "42"),
+        None => panic!("expected the mock item id"),
+    }
+}
+
+#[test]
+fn item_id_by_path_handles_missing_and_broken_responses() {
+    let empty_port = spawn_mock_server(String::from("{\"Items\":[]}"), 1);
+    let broken_port = spawn_mock_server(String::from("<html>500</html>"), 1);
+    let mut config = mock_config(empty_port);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    match emby.item_id_by_path("/data/movies/x.mp4") {
+        Some(_) => panic!("an empty Items list must not produce an id"),
+        None => {}
+    }
+    // The broken response must be reported with the oracle's warning wording.
+    let _previous = logger.start_capture();
+    config.emby_server_url = Some(format!("http://127.0.0.1:{}", broken_port));
+    let emby2 = Emby::new(&config, &logger);
+    match emby2.item_id_by_path("/data/movies/x.mp4") {
+        Some(_) => panic!("a broken response must not produce an id"),
+        None => {}
+    }
+    let lines = logger.lines();
+    let mut saw_warning = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].as_str().contains(
+            "⚠️ Error finding Emby item for /data/movies/x.mp4: response is not valid JSON",
+        ) {
+            saw_warning = true;
+        }
+        i = i + 1;
+    }
+    assert!(saw_warning);
+}
+
+#[test]
+fn item_id_by_path_sends_the_expected_request() {
+    let captured: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let captured_ref = &captured;
+    let found = std::thread::scope(|scope| {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => panic!("bind: {}", e),
+        };
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => panic!("local_addr: {}", e),
+        };
+        scope.spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _peer)) => {
+                    let mut buf = [0u8; 8192];
+                    let mut got: Vec<u8> = Vec::new();
+                    match stream.read(&mut buf) {
+                        Ok(n) => {
+                            let mut i = 0usize;
+                            while i < n {
+                                got.push(buf[i]);
+                                i = i + 1;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let request = match String::from_utf8(got) {
+                        Ok(text) => text,
+                        Err(_) => String::new(),
+                    };
+                    let mut guard = match captured_ref.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.push(request);
+                    let response =
+                        mock_response("HTTP/1.1 200 OK", "{\"Items\":[{\"Id\":\"42\"}]}");
+                    match stream.write_all(&response[..]) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    match stream.shutdown(std::net::Shutdown::Both) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+                Err(e) => panic!("accept: {}", e),
+            }
+        });
+        let config = mock_config(port);
+        let logger = Logger::new();
+        let emby = Emby::new(&config, &logger);
+        emby.item_id_by_path("/data/movies/x.mp4")
+    });
+    match found {
+        Some(id) => assert!(id == "42"),
+        None => panic!("expected the mock item id"),
+    }
+    let requests = match captured.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    assert!(requests.len() == 1);
+    let line = requests[0].as_str();
+    let target = format!(
+        "/emby/Items?{}",
+        query_string(&[("Path", "/data/movies/x.mp4"), ("Recursive", "true")])
+    );
+    assert!(has_prefix(line, "GET "));
+    assert!(line.contains(target.as_str()));
+    assert!(line.contains("X-Emby-Token: test-key"));
+    assert!(line.contains("User-Agent: ureq/2.12.1"));
+}
+
+#[test]
+fn refresh_item_sends_the_expected_request() {
+    let captured: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let captured_ref = &captured;
+    let ok = std::thread::scope(|scope| {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => panic!("bind: {}", e),
+        };
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => panic!("local_addr: {}", e),
+        };
+        scope.spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _peer)) => {
+                    let mut buf = [0u8; 8192];
+                    let mut got: Vec<u8> = Vec::new();
+                    match stream.read(&mut buf) {
+                        Ok(n) => {
+                            let mut i = 0usize;
+                            while i < n {
+                                got.push(buf[i]);
+                                i = i + 1;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let request = match String::from_utf8(got) {
+                        Ok(text) => text,
+                        Err(_) => String::new(),
+                    };
+                    let mut guard = match captured_ref.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.push(request);
+                    let response = mock_response("HTTP/1.1 200 OK", "{}");
+                    match stream.write_all(&response[..]) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    match stream.shutdown(std::net::Shutdown::Both) {
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+                Err(e) => panic!("accept: {}", e),
+            }
+        });
+        let config = mock_config(port);
+        let logger = Logger::new();
+        let emby = Emby::new(&config, &logger);
+        emby.refresh_item("abc", "file-created")
+    });
+    assert!(ok);
+    let requests = match captured.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    assert!(requests.len() == 1);
+    let line = requests[0].as_str();
+    let target = format!(
+        "/emby/Items/abc/Refresh?{}",
+        query_string(&[
+            ("Recursive", "false"),
+            ("ImageRefreshMode", "FullRefresh"),
+            ("MetadataRefreshMode", "FullRefresh"),
+            ("ReplaceAllImages", "false"),
+            ("ReplaceAllMetadata", "false"),
+        ])
+    );
+    assert!(has_prefix(line, "POST "));
+    assert!(line.contains(target.as_str()));
+    assert!(line.contains("X-Emby-Token: test-key"));
+    assert!(line.contains("User-Agent: ureq/2.12.1"));
+}
+
+#[test]
+fn delete_item_deletes_and_reports() {
+    let port = spawn_mock_server(String::from("{\"Items\":[]}"), 1);
+    let config = mock_config(port);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    assert!(emby.delete_item("42"));
+}
+
+#[test]
+fn delete_all_counts_recognised_items() {
+    let port = spawn_mock_server(String::from("{\"Items\":[{\"Id\":\"X\"}]}"), 6);
+    let config = mock_config(port);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    let mut paths: Vec<String> = Vec::new();
+    paths.push(String::from("/data/movies/a.mp4"));
+    paths.push(String::from("/data/movies/b.mp4"));
+    paths.push(String::from("/data/movies/c.mp4"));
+    assert!(emby.delete_all(&paths) == 3);
+}
+
+#[test]
+fn delete_all_skips_unknown_items() {
+    let port = spawn_mock_server(String::from("{\"Items\":[]}"), 3);
+    let config = mock_config(port);
+    let logger = Logger::new();
+    let emby = Emby::new(&config, &logger);
+    let mut paths: Vec<String> = Vec::new();
+    paths.push(String::from("/data/movies/a.mp4"));
+    paths.push(String::from("/data/movies/b.mp4"));
+    paths.push(String::from("/data/movies/c.mp4"));
+    assert!(emby.delete_all(&paths) == 0);
+}
+
+#[test]
+fn disabled_client_makes_no_requests() {
+    let logger = Logger::new();
+    // default_config has no emby_server_url, so the client is disabled.
+    let config = config::default_config();
+    let emby = Emby::new(&config, &logger);
+    match emby.item_id_by_path("/data/movies/x.mp4") {
+        Some(_) => panic!("a disabled client must not look items up"),
+        None => {}
+    }
+    assert!(!emby.refresh_item("abc", "file-created"));
+    assert!(!emby.refresh_library("/data/movies"));
+    assert!(!emby.delete_item("abc"));
+    emby.notify_updated("/data/movies/x.mp4");
+    let mut dirs: Vec<String> = Vec::new();
+    dirs.push(String::from("/data/movies"));
+    emby.batch_refresh(&dirs);
+    let mut paths: Vec<String> = Vec::new();
+    paths.push(String::from("/data/movies/x.mp4"));
+    emby.notify_all_updated(&paths);
+    assert!(emby.delete_all(&paths) == 0);
+}

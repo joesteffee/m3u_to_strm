@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Port of src/emby.rs (the Rust oracle, v2.2.0): the Emby library client —
+# item lookup by container path, per-item and library refreshes, orphan
+# cleanup, and the parallel notification/delete helpers — running on the
+# vendored //httpclient engine (GET/POST/DELETE via open_stream_method).
+rattle_library(
+    name = "emby",
+    deps = [
+        "@rattle//library/std",
+        "//config",
+        "//http",
+        "//httpclient",
+        "//log",
+        "//paths",
+    ],
+)
+
+rattle_test(
+    name = "emby_test",
+    size = "small",
+    crate = ":emby",
+)
