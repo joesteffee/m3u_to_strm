@@ -27,9 +27,22 @@ Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_N
 
 ## Next (in order)
 
-1. runner. 2. app/main — includes the BRIEF's "reject https URLs at
-   startup" check (the engine-backed http functions already reject https with a clear error,
-   wired and tested; the startup check belongs to the app entry point).
+**Why the last run stalled (reviewer, 2026-12-27 02:45):** six hours went into reading, no line was
+written. Memory filled up, was lost, and the same files were read again. So:
+- Read `wiki/crate-apis.md` (all signatures) and the one part of `src/runner.rs` you are porting.
+  Do not reread the other crates or search the Rattle library first. Let the compiler tell you.
+- Write a file within your first 10 tool calls. Build and **commit after every step below**.
+
+1. runner, in `rattle/runner/` (`strm/BUILD.bazel` is the template), one step per commit:
+   a. BUILD + `Category`, `layout`, `CategoryReport`, `report` (runner.rs 219-278), with a test.
+      Use `BTreeSet<String>` for path sets. Only the order of refresh requests may differ.
+   b. `find_file_with_url`, `process_category` (280-366).
+   c. `cleanup_orphaned`, `cleanup_empty_dirs` (368-447). Use `policy::too_many_orphans`.
+   d. `download` (49-95).
+   e. `process`, `run_cycle` (43-46, 98-217). Skip `folders_for` and `Stats` (unused).
+   f. Port the 21 tests in `tests/pipeline.rs`, a few per commit, against a mock server.
+2. app/main (`src/main.rs`): same flags, messages and exit codes; use `policy::next_wait`. Reject
+   https URLs at startup with a clear error (http functions already do so when called).
 3. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
    same fixtures plus a large generated playlist. Output trees byte-identical; record time and
    memory for both. The proved cores copy each line, so check that large playlists stay fast.
