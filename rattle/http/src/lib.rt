@@ -16,8 +16,9 @@
 //!
 //! Documented deviations from the oracle:
 //!
-//! 1. `Utf8Stream` validates with a hand-rolled `utf8_prefix` scanner instead of the
-//!    oracle's `std::str::from_utf8` + `Utf8Error::valid_up_to`/`error_len`. The Rattle
+//! 1. `Utf8Stream` validates with an `utf8_prefix` scanner that delegates its scan to the
+//!    proved core `loopprobe::utf8_walk` instead of the oracle's `std::str::from_utf8`
+//!    + `Utf8Error::valid_up_to`/`error_len`. The Rattle
 //!    standard library exposes those accessors, but no user crate in this repo has been
 //!    shown to reach `core::str` items from a `rattle_library`, so the oracle's exact call
 //!    chain is not provably available here. `utf8_prefix` reproduces the same observable
@@ -75,6 +76,7 @@
 //!    through `ClientError` (deviation 7), which must not be trusted for wording.
 
 use httpclient::{get_with_redirects, open_stream, resolve_location, Header, OpenStream};
+use loopprobe::utf8_walk;
 use std::fs;
 use std::io;
 use std::io::{Read, Write};
@@ -257,61 +259,14 @@ impl Utf8Stream {
 /// * `incomplete == false` and `valid_up_to < bytes.len()` — a definitely-invalid sequence starts
 ///   at `valid_up_to` (`error_len().is_some()`); the caller reports it.
 fn utf8_prefix(bytes: &[u8]) -> (usize, bool) {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 128 {
-            i = i + 1;
-        } else if b >= 194 && b <= 223 {
-            let status = seq_ok(bytes, i, 2);
-            if status == 1 {
-                return (i, true);
-            }
-            if status == 2 {
-                return (i, false);
-            }
-            i = i + 2;
-        } else if b >= 224 && b <= 239 {
-            let status = seq_ok(bytes, i, 3);
-            if status == 1 {
-                return (i, true);
-            }
-            if status == 2 {
-                return (i, false);
-            }
-            i = i + 3;
-        } else if b >= 240 && b <= 244 {
-            let status = seq_ok(bytes, i, 4);
-            if status == 1 {
-                return (i, true);
-            }
-            if status == 2 {
-                return (i, false);
-            }
-            i = i + 4;
-        } else {
-            return (i, false);
-        }
-    }
-    (i, false)
-}
-
-/// Check the `need - 1` continuation bytes of the sequence starting at `start`.
-/// Returns 0 when the whole sequence is present and well formed, 1 when the input ended before
-/// the sequence completed (incomplete), and 2 when a continuation byte is out range (invalid).
-fn seq_ok(bytes: &[u8], start: usize, need: usize) -> usize {
-    let mut j = 1usize;
-    while j < need {
-        if start + j >= bytes.len() {
-            return 1;
-        }
-        let c = bytes[start + j];
-        if c < 128 || c > 191 {
-            return 2;
-        }
-        j = j + 1;
-    }
-    0
+    // The scan itself is the proved core `loopprobe::utf8_walk` — an extraction of this
+    // very scanner (handoff/STATUS.md R8: production must call the proved cores so the
+    // proofs cover shipped code, the way `playlist::starts_with` calls
+    // `loopprobe::chars_start_with`). Same lead-byte ranges, same continuation-byte
+    // check, same leniency for over-long encodings and surrogates, so the observable
+    // behaviour is unchanged; the `&[u8]` -> `Vec<u8>` conversion stays here, outside
+    // the core.
+    utf8_walk(bytes.to_vec())
 }
 
 // ---------------------------------------------------------------------------

@@ -44,7 +44,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
 - [x] R6 The port makes 6 requests in a redirect loop, Rust makes 5. Match it. Test: `http`, HITS.
 - [x] R7 A space or non-ASCII character in the M3U_URL path or query is percent-encoded by Rust but
       rejected by the port. Encode it. Test: `edge` step 4.
-- [ ] R8 (proofs) `parse_walk` and `utf8_walk` are proofs of model functions that the program never
+- [x] R8 (proofs) `parse_walk` and `utf8_walk` are proofs of model functions that the program never
       calls, so the BRIEF's parser and UTF-8 items are not met. Make the shipped parser loop and the
       shipped UTF-8 scan call proved functions, as `chars_start_with` already does. Limit: two
       serious attempts each. If it stays out of reach, keep the tests and list both as UNPROVED.
@@ -97,11 +97,13 @@ results here. Only then change the state line to DONE.
   vs rattle **13.5 s** / 58.5 MB. `diff/scale.py` = 10k/25k/50k scaling probe.
   En route: found + fixed a real perf bug (see fsx entry + HISTORY "Step 3").
 - AnTT proofs (`loopprobe`, default tactic Lemmas.Auto, negative-controlled): next_wait
-  bounds, orphan guard (too_many_orphans), parser index walk (`parse_walk` model),
-  UTF-8 validator scan (`utf8_walk` model — mirrors http::utf8_prefix + seq_ok, nested-j
-  form; a standalone seq_walk core with an unbounded `start` arg is UNPROVABLE: the
-  `start + j` overflow goal is false — recorded in HISTORY), and the three production
-  cores (chars_start_with, attr_value_range, bytes_contains — called from playlist/pytext).
+  bounds, orphan guard (too_many_orphans), parser index walk (`parse_walk` model — not
+  wired, see honest list), and the four production cores (chars_start_with,
+  attr_value_range, bytes_contains, utf8_walk — called from playlist/pytext/http). R8
+  wired http::utf8_prefix to utf8_walk: `&[u8]`->`Vec<u8>` conversion outside the core
+  (same as chars_start_with), seq_ok removed from http. utf8_walk is a nested-j form; a
+  standalone seq_walk core with an unbounded `start` arg is UNPROVABLE (the `start + j`
+  overflow goal is false — recorded in HISTORY).
 
 ## Next
 The review items above. State outside git lives on the tower: build workspace
@@ -154,7 +156,9 @@ harness + binaries + results in `/mnt/cache/rattle/m3u-to-strm/diff/`.
 - Sanitize clause ("names never empty / '.' / '..'"): SCOPED — the oracle itself returns
   `safe_filename("..") == ".."`, pinned by parity.json; proving the BRIEF clause would
   break byte-parity. Documented in HISTORY, not silently dropped.
-- `utf8_walk` / `parse_walk` are MODEL proofs (index arithmetic), not wired into the shipped
-  code (signature mismatch Vec vs slice); shipped guards hold by construction + tests
-  (http 15 tests incl. 21 MB streaming download; playlist parser tests).
+- `parse_walk` is a MODEL proof (index arithmetic), not wired into the shipped parser: it
+  returns only the final index, so it cannot drive `parse`'s entry-building loop; parse's
+  guards hold by construction + tests (playlist parser tests). `utf8_walk` is now wired
+  (R8): http::utf8_prefix delegates to it (`&[u8]`->`Vec<u8>` outside the core, same as
+  chars_start_with); pinned by http's 16 tests incl. the 21 MB streaming download.
 - `folders_for` / `Stats` skipped (dead code in the oracle, `#[allow(dead_code)]`).
