@@ -5,8 +5,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # key="value" extraction per handoff/STATUS.md, mirroring the regex crate's
 # leftmost-first captures() semantics. Logging was omitted at the first port
 # (no log crate yet); log_summary and its join_strings replacement for
-# Vec::join were added 2026-12-27 for the runner port, while the log-only
-# truncate stays unported.
+# Vec::join were added 2026-12-27 for the runner port, and R4 (2026-12-28)
+# re-added parse's per-item debug lines plus the log-only truncate.
 rattle_library(
     name = "playlist",
     deps = [

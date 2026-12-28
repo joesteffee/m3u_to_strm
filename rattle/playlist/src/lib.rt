@@ -18,9 +18,13 @@
 //!
 //! Logging was omitted at the first port (the `log` module came later);
 //! `log_summary` and its `join_strings` replacement for `Vec::join` were
-//! added 2026-12-27 for the runner port, while the log-only `truncate`
-//! stays unported and the oracle's `group_title` (computed only to be
-//! logged) is dropped. The
+//! added 2026-12-27 for the runner port. R4 (reviewer finding) re-added the
+//! per-item debug lines on 2026-12-28: `parse` takes a `logger` (deviation 1
+//! pattern) and — only when DEBUG is on, so the big run pays nothing — logs
+//! the total line count and the skipped / found movie / found series /
+//! filtered channel lines, which brought the log-only `truncate` and the
+//! oracle's `group_title` (computed only to be logged) back into the crate.
+//! The
 //! oracle's `#[derive(...)]` clauses are dropped too — Rattle derives are
 //! unverified here — and the tests compare fields instead of whole structs.
 //!
@@ -44,6 +48,7 @@ use config::filtered_by_country;
 use config::CountryRule;
 use loopprobe::attr_value_range;
 use loopprobe::chars_start_with;
+use log::Level;
 use log::Logger;
 use pytext::contains_ignore_ascii_case;
 use pytext::py_split_lines;
@@ -121,7 +126,33 @@ fn extract_quoted_attr(line: &str, key: &str) -> Option<String> {
     }
 }
 
-pub fn parse(playlist_text: &str, rule: &CountryRule) -> Playlist {
+/// First `max` characters of `text` — characters, not bytes, the way the
+/// oracle's `info[:100]` sliced (src/playlist.rs:113-116). Log-only; re-ported
+/// for R4's "Skipping item without tvg-name" line.
+fn truncate(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count < max {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+/// The `group-title` attribute value, trimmed and lowercased. The oracle
+/// computes it only to log it (src/playlist.rs:82-85); re-added for R4 and
+/// gated on DEBUG by the caller, so the big run never pays for it. The capture
+/// mirrors the oracle's regex via `extract_quoted_attr`.
+fn log_group_title(info: &str) -> String {
+    match extract_quoted_attr(info, "group-title") {
+        None => String::new(),
+        Some(raw) => py_trim(raw.as_str()).to_lowercase(),
+    }
+}
+
+pub fn parse(logger: &Logger, playlist_text: &str, rule: &CountryRule) -> Playlist {
     let lines = py_split_lines(playlist_text);
     let mut out = Playlist {
         movies: std::vec![],
@@ -131,6 +162,13 @@ pub fn parse(playlist_text: &str, rule: &CountryRule) -> Playlist {
         no_tvg_name_count: 0,
         filtered_live_count: 0,
     };
+    // R4: the oracle logs the total line count once (src/playlist.rs:50). The
+    // text is built only when DEBUG is on so the 225k run pays nothing.
+    if logger.enabled(Level::Debug) {
+        logger.debug(
+            format!("Playlist has {} total lines", lines.len()).as_str(),
+        );
+    }
 
     let mut index = 0usize;
     while index < lines.len() {
@@ -149,32 +187,95 @@ pub fn parse(playlist_text: &str, rule: &CountryRule) -> Playlist {
         };
         index += 1;
         out.extinf_count += 1;
+        // One level check per item; every debug text below is built only when
+        // this is true (R4).
+        let debug_on = logger.enabled(Level::Debug);
 
         let tvg_raw = extract_quoted_attr(info, "tvg-name");
         let tvg_name: String = match tvg_raw {
             None => {
                 out.no_tvg_name_count += 1;
+                if debug_on {
+                    logger.debug(
+                        format!(
+                            "Skipping item without tvg-name: {}...",
+                            truncate(info, 100).as_str()
+                        )
+                        .as_str(),
+                    );
+                }
                 continue;
             }
             Some(raw) => py_trim(raw.as_str()).to_string(),
         };
         if tvg_name.len() == 0 {
             out.no_tvg_name_count += 1;
+            if debug_on {
+                logger.debug(
+                    format!(
+                        "Skipping item without tvg-name: {}...",
+                        truncate(info, 100).as_str()
+                    )
+                    .as_str(),
+                );
+            }
             continue;
         }
 
+        // group_title is computed only to be logged (src/playlist.rs:82-85);
+        // gate it on DEBUG like the rest of the R4 lines.
+        let group_title = if debug_on {
+            log_group_title(info)
+        } else {
+            String::new()
+        };
+
         if contains_ignore_ascii_case(url, "/movie/") {
+            if debug_on {
+                logger.debug(
+                    format!(
+                        "Found movie: {} (group: {})",
+                        tvg_name.as_str(),
+                        group_title.as_str()
+                    )
+                    .as_str(),
+                );
+            }
             out.movies.push(Item {
                 tvg_name: tvg_name,
                 url: url.to_string(),
             });
         } else if contains_ignore_ascii_case(url, "/series/") {
+            if debug_on {
+                logger.debug(
+                    format!(
+                        "Found series: {} (group: {})",
+                        tvg_name.as_str(),
+                        group_title.as_str()
+                    )
+                    .as_str(),
+                );
+            }
             out.series.push(Item {
                 tvg_name: tvg_name,
                 url: url.to_string(),
             });
         } else if filtered_by_country(&tvg_name, rule) {
             out.filtered_live_count += 1;
+            if debug_on {
+                let code = match naming::extract_country_code(&tvg_name) {
+                    Some(c) => c,
+                    None => "None",
+                };
+                logger.debug(
+                    format!(
+                        "Filtered live TV channel: {} (country code: {})",
+                        tvg_name.as_str(),
+                        code
+                    )
+                    .as_str(),
+                );
+            }
         } else {
             out.live_tv.push(format!("{}\n{}", info, url));
         }
@@ -296,7 +397,7 @@ fn classification_uses_the_url_not_the_group_title() {
         entry("US|News", "http://h/live/1.ts", Some("News")),
         "http://host/live/1.ts"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.movies.len() != 1 {
         panic!("expected 1 movie");
     }
@@ -318,7 +419,7 @@ fn a_movie_group_with_a_live_url_is_still_live_tv() {
         entry("Channel", "http://host/live/1.ts", Some("Movies")),
         "http://host/live/1.ts"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.movies.len() != 0 {
         panic!("a movie group title must not classify a live URL as a movie");
     }
@@ -336,7 +437,7 @@ fn url_matching_ignores_case() {
         entry("B", "http://h/Series/1.mkv", None),
         "http://h/Series/1.mkv"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.movies.len() != 1 {
         panic!("expected 1 movie (uppercase URL)");
     }
@@ -351,7 +452,7 @@ fn entries_without_a_name_are_counted_and_skipped() {
         "#EXTINF:-1 tvg-id=\"x\",No Name\n{}",
         "http://host/movie/1.mp4"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.no_tvg_name_count != 1 {
         panic!("expected no_tvg_name_count 1");
     }
@@ -370,7 +471,7 @@ fn an_empty_name_is_skipped() {
         "#EXTINF:-1 tvg-name=\"\",Nothing",
         "http://host/movie/1.mp4"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.no_tvg_name_count != 1 {
         panic!("expected no_tvg_name_count 1");
     }
@@ -388,7 +489,7 @@ fn country_codes_filter_only_live_tv() {
         entry("US|Movie", "http://h/movie/1.mp4", None),
         "http://h/movie/1.mp4"
     );
-    let playlist = parse(&text, &rule);
+    let playlist = parse(&Logger::new(), &text, &rule);
     if playlist.live_tv.len() != 1 {
         panic!("expected exactly 1 live_tv entry");
     }
@@ -407,7 +508,7 @@ fn country_codes_filter_only_live_tv() {
 #[test]
 fn live_entries_keep_the_raw_info_line_and_url() {
     let info = entry("Channel", "http://h/live/1.ts", None);
-    let playlist = parse(&format!("{}\nhttp://h/live/1.ts", info), &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &format!("{}\nhttp://h/live/1.ts", info), &CountryRule::Off);
     if playlist.live_tv.len() != 1 {
         panic!("expected 1 live_tv entry");
     }
@@ -420,7 +521,7 @@ fn live_entries_keep_the_raw_info_line_and_url() {
 #[test]
 fn a_trailing_entry_without_a_url_is_still_counted() {
     let info = entry("Channel", "http://h/live/1.ts", None);
-    let playlist = parse(&info, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &info, &CountryRule::Off);
     if playlist.extinf_count != 1 {
         panic!("expected extinf_count 1");
     }
@@ -440,7 +541,7 @@ fn non_extinf_lines_are_ignored() {
         entry("A", "http://h/movie/1", None),
         "http://h/movie/1"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.extinf_count != 1 {
         panic!("expected extinf_count 1");
     }
@@ -500,7 +601,7 @@ fn tvg_name_values_are_py_trimmed() {
         "#EXTINF:-1 tvg-name=\"  Padded  \",x\n{}",
         "http://h/movie/1.mp4"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.movies.len() != 1 {
         panic!("a padded name should still classify");
     }
@@ -515,7 +616,7 @@ fn a_whitespace_only_tvg_name_is_skipped() {
         "#EXTINF:-1 tvg-name=\"   \",x\n{}",
         "http://h/movie/1.mp4"
     );
-    let playlist = parse(&text, &CountryRule::Off);
+    let playlist = parse(&Logger::new(), &text, &CountryRule::Off);
     if playlist.no_tvg_name_count != 1 {
         panic!("a whitespace-only name should count as missing");
     }
@@ -526,7 +627,7 @@ fn a_whitespace_only_tvg_name_is_skipped() {
 
 #[test]
 fn empty_input_gives_an_empty_playlist() {
-    let p = parse("", &CountryRule::Off);
+    let p = parse(&Logger::new(), "", &CountryRule::Off);
     if !p.is_empty() {
         panic!("an empty playlist should be empty");
     }
@@ -612,5 +713,65 @@ fn log_summary_reports_counts_and_filter_mode() {
     }
     if !saw_classified {
         panic!("the classification counts must be logged");
+    }
+}
+
+#[test]
+fn debug_lines_match_the_oracle_when_debug_is_on() {
+    let logger = Logger::new();
+    let _previous = logger.start_capture();
+    let rule = CountryRule::Exclude(vec!["US".to_string()]);
+    let text = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        entry("Movie One", "http://h/movie/1.mp4", Some("Movies")),
+        "http://h/movie/1.mp4",
+        entry("Show One", "http://h/series/1.mkv", Some("Series")),
+        "http://h/series/1.mkv",
+        entry("US|News", "http://h/live/1.ts", None),
+        "http://h/live/1.ts",
+        "#EXTINF:-1,No Name",
+        "http://h/live/2.ts"
+    );
+    parse(&logger, &text, &rule);
+    let lines = logger.lines();
+    let mut saw_total = false;
+    let mut saw_skip = false;
+    let mut saw_movie = false;
+    let mut saw_series = false;
+    let mut saw_filtered = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if line.contains("Playlist has 8 total lines") {
+            saw_total = true;
+        }
+        if line.contains("Skipping item without tvg-name: #EXTINF:-1,No Name...") {
+            saw_skip = true;
+        }
+        if line.contains("Found movie: Movie One (group: movies)") {
+            saw_movie = true;
+        }
+        if line.contains("Found series: Show One (group: series)") {
+            saw_series = true;
+        }
+        if line.contains("Filtered live TV channel: US|News (country code: US)") {
+            saw_filtered = true;
+        }
+        i = i + 1;
+    }
+    if !saw_total {
+        panic!("the total line count must be logged at DEBUG");
+    }
+    if !saw_skip {
+        panic!("an item without tvg-name must be logged as skipped at DEBUG");
+    }
+    if !saw_movie {
+        panic!("a found movie must be logged at DEBUG with the lowercased group");
+    }
+    if !saw_series {
+        panic!("a found series must be logged at DEBUG with the lowercased group");
+    }
+    if !saw_filtered {
+        panic!("a filtered live channel must be logged at DEBUG with its country code");
     }
 }

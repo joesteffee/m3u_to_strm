@@ -541,7 +541,7 @@ pub fn process(
     };
 
     let rule = config.country_rule();
-    let mut parsed = parse(text.as_str(), &rule);
+    let mut parsed = parse(logger, text.as_str(), &rule);
     let base = &config.media_url_base;
     match base {
         Some(base_url) => {
