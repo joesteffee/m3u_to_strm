@@ -96,6 +96,29 @@ pub fn filtered_by_country(tvg_name: &str, rule: &CountryRule) -> bool {
     }
 }
 
+impl CountryRule {
+    /// The oracle's `CountryRule::label` (src/config.rs:81), returning
+    /// `String` instead of `&'static str` (deviation: static-literal
+    /// lifetimes unverified here).
+    pub fn label(&self) -> String {
+        match self {
+            CountryRule::Off => String::from("off"),
+            CountryRule::Include(_) => String::from("include"),
+            CountryRule::Exclude(_) => String::from("exclude"),
+        }
+    }
+
+    /// The oracle's `CountryRule::codes` (src/config.rs:89), as
+    /// `Vec<String>` instead of `Vec<&str>` (same deviation).
+    pub fn codes(&self) -> Vec<String> {
+        match self {
+            CountryRule::Off => Vec::new(),
+            CountryRule::Include(codes) => codes.clone(),
+            CountryRule::Exclude(codes) => codes.clone(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- environment
 
 /// A named string pair: one environment entry. Presence in the table means
@@ -713,6 +736,32 @@ fn emby_requires_both_url_and_key() {
     let cfg = build_in(&env_of(&[("EMBY_API_KEY", "")])).unwrap();
     if cfg.emby_enabled() {
         panic!("empty key -> not emby_enabled");
+    }
+}
+
+#[test]
+fn country_rule_label_and_codes() {
+    let off = CountryRule::Off;
+    if off.label().as_str() != "off" {
+        panic!("off rule label");
+    }
+    if off.codes().len() != 0 {
+        panic!("off rule has no codes");
+    }
+    let include = CountryRule::Include(vec![String::from("US"), String::from("CA")]);
+    if include.label().as_str() != "include" {
+        panic!("include rule label");
+    }
+    let codes = include.codes();
+    if codes.len() != 2 || codes[0].as_str() != "US" || codes[1].as_str() != "CA" {
+        panic!("include codes must be preserved in order");
+    }
+    let exclude = CountryRule::Exclude(vec![String::from("GB")]);
+    if exclude.label().as_str() != "exclude" {
+        panic!("exclude rule label");
+    }
+    if exclude.codes()[0].as_str() != "GB" {
+        panic!("exclude code");
     }
 }
 

@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The application binary: port of the oracle's src/main.rs. Per the BRIEF,
+# tests live in the library crates (tests in a binary crate compile but do
+# not run), so this target carries no tests of its own.
+rattle_binary(
+    name = "app",
+    deps = [
+        "@rattle//library/std",
+        "//config",
+        "//emby",
+        "//fsx",
+        "//http",
+        "//log",
+        "//policy",
+        "//runner",
+    ],
+)

@@ -2,19 +2,20 @@
 
 STATE: IN PROGRESS
 
-Last updated: 2026-12-27 15:47 (runner step 1f DONE: all 21 `tests/pipeline.rs` tests ported;
-runner 41, suite 15/15 targets, 229 tests. Next: step 2, app/main).
+Last updated: 2026-12-27 16:28 (step 2 DONE: app/main ported + verified on tower — flags,
+exit codes, https startup rejection, --explain format, USAGE byte-identical; 230 tests.
+Next: step 3, differential test).
 **Keep this file under 150 lines.** Rereading a long file is what makes each step slow. Record
 only state, next step, unproved items, regressions and commands here. Put long notes in HISTORY.md
 and do not read that file in full.
 
-## Done (15/15 test targets, 229 tests, suite rerun uncached 2026-12-27 15:47)
+## Done (15/15 test targets, 230 tests, suite rerun uncached 2026-12-27 16:28)
 
-policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 14 (184 parity cases),
-playlist 15, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10, httpclient 15 (vendored
-engine), http 15 (pure core: query_string, reason, Utf8Stream; transport half: get_text,
-fetch_to_file, error_text, io_text over //httpclient — 10 transport tests incl. https
-rejection, 21 MB streaming download, redirect chain, utf-8 rejection).
+policy 6, media_url 9, pytext 3, naming 37 (192 parity cases), config 15 (184 parity cases +
+CountryRule label/codes), playlist 15, paths 9 (12 parity cases), log 19, fsx 7, httpcommon 10,
+httpclient 15 (vendored engine), http 15 (pure core: query_string, reason, Utf8Stream; transport
+half: get_text, fetch_to_file, error_text, io_text over //httpclient — 10 transport tests incl.
+https rejection, 21 MB streaming download, redirect chain, utf-8 rejection).
 emby 16 (Emby library client: item lookup by container path, per-item + library refresh, orphan
 cleanup, parallel notify/delete on `thread::scope` with an `AtomicUsize` work counter; hand-rolled
 JSON scanner; requests via `//httpclient` `open_stream_method`, GET/POST/DELETE).
@@ -30,6 +31,10 @@ fixtures "The Matrix (1999)" / "Severance S01E01" pinned; limit warning, orphan-
 and full-pipeline texts checked against the oracle) + ALL 21 `tests/pipeline.rs` tests (step 1f:
 mock-server support + Harness in lib.rt; TcpListener thread, Arc<Mutex> state, set_modified cache
 aging, Emby healthy/broken modes, "500" download-error text all proved).
+app (step 2 — src/main.rs ported, verified on tower): --help USAGE byte-identical (1581 B),
+--version, unknown arg → 2, missing M3U_URL → 2, https M3U_URL → 2 at startup (BRIEF risk 2,
+new message), --explain format matches; `main() -> u8` + io::write(1|2) (no ExitCode/print!
+macros); deviations 1-8 in main.rt header.
 `loopprobe` = proved loop cores.
 
 Deduplication was removed from the Rust source (2.2.0). Do not port it or EMBY_NATIVE_PATHS.
@@ -53,15 +58,12 @@ written. Memory filled up, was lost, and the same files were read again. So:
       deviation 11 added; `policy::too_many_orphans` guard tested with 55-of-60 missing at 10%.
    d. DONE (2026-12-27): `download` (49-95), 16/16 tests; deviation 12 added; f64 `{:.1}` age
       formatting, `SystemTime`/`fs::metadata`, and `fetch_to_file` all proved on first build.
-   e. DONE (2026-12-27): `process` (98-220) + `run_cycle` (43-46), runner 20/20; deviation 13
-      added; `playlist::log_summary` + `join_strings` added to the playlist crate (15/15) since
-      `process` needs the summary lines. Note: `parse` classifies by URL path (`/movie/`,
-      `/series/`), not by name. Next: step f.
-   f. DONE (2026-12-27): all 21 `tests/pipeline.rs` tests ported into lib.rt (3 batches:
-      1f.1 support+Harness+cache, 1f.2 cleanup/limit/country, 1f.3 Emby+failure+media_url_base),
-      41/41 runner. Next: step 2, app/main.
-2. app/main (`src/main.rs`): same flags, messages and exit codes; use `policy::next_wait`. Reject
-   https URLs at startup with a clear error (http functions already do so when called).
+   e. DONE (2026-12-27): `process` (98-220) + `run_cycle` (43-46), runner 20/20; deviation 13;
+      playlist crate +`log_summary`/`join_strings` (15/15). `parse` classifies by URL path.
+   f. DONE (2026-12-27): all 21 `tests/pipeline.rs` tests ported (1f.1 support+Harness,
+      1f.2 cleanup/limit/country, 1f.3 Emby+failure+media_url_base), 41/41 runner.
+2. DONE (2026-12-27): app/main — `rattle/app/` port of src/main.rs; flags/messages/exit codes
+   verified on tower; https rejected at startup (exit 2); config +CountryRule::label/codes.
 3. Differential test: Rust binary (rust:1-bookworm, `cargo test --locked`) against Rattle on the
    same fixtures plus a large generated playlist. Output trees byte-identical; record time and
    memory for both. The proved cores copy each line, so check that large playlists stay fast.
@@ -115,7 +117,8 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
   Per the BRIEF: reject https with a clear error, never fall back silently. WIRED AND TESTED
   at the http level (`https_is_rejected_with_a_clear_error_and_never_falls_back` covers both
   `get_text` and `fetch_to_file`; nothing is contacted — prepare() rejects before any socket).
-  The BRIEF's "at startup" check lands with app/main (Next 4).
+  The BRIEF's "at startup" check landed with app/main (step 2): https M3U_URL → exit 2 before
+ any work.
 
 ## Blockers
 
@@ -123,18 +126,16 @@ Never weaken a contract, add an axiom, use `proved = False`, or skip a test to g
 
 ## Test commands
 
-- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby strm runner MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
+- Sync: `cd rattle && COPYFILE_DISABLE=1 tar cf - app policy media_url pytext naming config playlist paths loopprobe probe smoke log fsx httpcommon httpclient http emby strm runner MODULE.bazel .bazelrc .bazelversion | ssh -o BatchMode=yes tower 'tar xf - -C /mnt/cache/rattle/m3u-to-strm'` (use `COPYFILE_DISABLE=1` to avoid macOS `._*` AppleDouble files; the crates land at the TOP level of the build copy, not under a `rattle/` subdir)
 - Full suite: `ssh tower 'docker exec -w /work/m3u-to-strm rattle-build bash -c "export
   PATH=/root/.cargo/bin:/usr/local/bin:\$PATH; bazel test //... --nocache_test_results
   2>&1 | tail -6"'`
   → "Executed 15 out of 15 tests: 15 tests pass" (policy 6, media_url 9, pytext 3, naming 37,
-  config 14, playlist 15, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 15,
-  emby 16, strm 12, runner 41).
-  With `--test_output=all` it also prints `ok <crate>::<test>` per test; the theorem step
-  re-proves the next_wait bounds and the orphan guard. Per-crate test logs: locate with
-  `find /root/.cache/bazel -name test.log -path *<crate>_test* | head -1` — but NOTE: multiple
-  bazel output bases exist (other projects build on this tower), so verify the log's test
-  names are actually ours before trusting a count.
+  config 15, playlist 15, paths 9, log 19, fsx 7, httpcommon 10, httpclient 15, http 15,
+  emby 16, strm 12, runner 41); `bazel build //app:app` builds the binary (no tests by design).
+  With `--test_output=all` it prints `ok <crate>::<test>` per test; the theorem step re-proves
+  the next_wait bounds + orphan guard. Several bazel output bases exist on tower — verify a
+  log's test names are ours before trusting a count.
 - Naming generator (re-run after editing `src/naming.rs` or `tests/fixtures/parity.json`):
   `python3 rattle/naming/tools/gen_parity.py` — extracts all 18 patterns verbatim and all 192
   naming fixture cases into the two marker-delimited generated sections of

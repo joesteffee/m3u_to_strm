@@ -1,0 +1,256 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+// Port of the oracle's `src/main.rs` (v2.2.0): flag parsing, the resolved
+// configuration explanation, and the run loop.
+//
+// Deviations from the oracle:
+//  1. `env!("CARGO_PKG_VERSION")` becomes the pinned VERSION constant below
+//     (Cargo.toml says 2.2.0); Rattle has no compile-time env macro. Keep
+//     the two in sync.
+//  2. Rattle has no `ExitCode` and no `print!`/`println!`/`eprint!` macros:
+//     stdout/stderr go through `std::io::write(1|2, ...)` (probe precedent)
+//     and `main` returns `u8`.
+//  3. The oracle's free `log::error/info/warning` functions become methods on
+//     an explicit `Logger` (runner port deviation 1), so main owns one and
+//     passes it to `run_cycle`/`Emby::new`.
+//  4. `Emby::new` takes `(config, logger)` in the ported emby crate.
+//  5. BRIEF known-risk 2: an `https://` M3U_URL is rejected here at startup
+//     with a clear error (exit 2). The oracle only fails when the fetch runs;
+//     the message below is new (the oracle has no such path).
+//  6. `CountryRule::label`/`codes` return `String`/`Vec<String>` (config
+//     crate deviation), so the country-filter line joins with a local loop
+//     instead of `Vec::join`.
+//  7. The oracle calls `runner::next_wait`; this port calls
+//     `policy::next_wait` (BRIEF step 2). The bodies are equivalent — the
+//     policy header proves the clamp reordering.
+//  8. `config.movies_dir.display()` etc. print the ported `String` fields
+//     directly (the oracle's fields are `PathBuf`).
+
+use config::build;
+use config::Config;
+use emby::Emby;
+use fsx::Fs;
+use http::PLAYLIST_READ_TIMEOUT_SECONDS;
+use log::Logger;
+use policy::next_wait;
+use runner::run_cycle;
+
+const VERSION: &str = "2.2.0";
+
+const USAGE: &str = "m3u-to-strm — convert an IPTV M3U playlist into STRM files for Emby\n\nUsage:\n  m3u-to-strm              Convert, then repeat every INTERVAL_SECONDS (0 = run once)\n  m3u-to-strm --once       Convert exactly once; exit 1 if the pass failed\n  m3u-to-strm --explain    Print the resolved configuration and exit (no network)\n  m3u-to-strm --help       Show this help\n  m3u-to-strm --version    Show the version\n\nEnvironment:\n  M3U_URL                  Playlist URL                     (required to convert)\n  EMBY_SERVER_URL          Emby base URL                    (optional)\n  EMBY_API_KEY             Emby API key                     (required with the URL)\n  EMBY_MOVIES_PATH         Mount of the movie library\n  EMBY_SERIES_PATH         Mount of the series library\n  EMBY_LIVETV_PATH         Mount of the live TV library\n  REMOVE_FILES             true = delete folders left empty (default false)\n  REMOVE_ORPHANED          true = delete STRM files the playlist dropped (default false)\n  MAX_ORPHAN_PERCENT       Skip that removal when it would take more than this share\n                           of a library, 100 = no limit     (default 5)\n  INTERVAL_SECONDS         Seconds between passes           (default 0)\n  MAX_ITEMS_PER_RUN        New items per pass, 0 = no limit (default 0)\n  M3U_CACHE_HOURS          Playlist cache lifetime          (default 8)\n  MEDIA_URL_BASE           Origin for generated media URLs  (optional)\n  PLAYLIST_READ_TIMEOUT_SECONDS  Playlist read timeout     (default 3600)\n  LOG_LEVEL                DEBUG|INFO|WARNING|ERROR         (default INFO)\n";
+
+fn out(text: &str) {
+    let _ = std::io::write(1, text.as_bytes());
+}
+
+fn err(text: &str) {
+    let _ = std::io::write(2, text.as_bytes());
+}
+
+fn main() -> u8 {
+    let logger = Logger::new();
+    logger.init_from_env();
+
+    let mut once = false;
+    let mut explain = false;
+    let mut args = std::env::args();
+    // Drop the program path, like the oracle's `.skip(1)`.
+    let _ = args.next();
+    loop {
+        match args.next() {
+            None => break,
+            Some(arg) => {
+                if arg.as_str() == "--once" {
+                    once = true;
+                } else if arg.as_str() == "--explain" {
+                    explain = true;
+                } else if arg.as_str() == "--help" || arg.as_str() == "-h" {
+                    out(USAGE);
+                    return 0;
+                } else if arg.as_str() == "--version" || arg.as_str() == "-V" {
+                    out(format!("m3u-to-strm {}\n", VERSION).as_str());
+                    return 0;
+                } else {
+                    logger.error(
+                        format!("❌ Unknown argument: {}", arg).as_str(),
+                    );
+                    err(USAGE);
+                    return 2;
+                }
+            }
+        }
+    }
+
+    // The oracle's `Config::from_env()`; the ported config crate exposes
+    // the same construction as the free `build()`.
+    let config = match build() {
+        Ok(config) => config,
+        Err(error) => {
+            logger.error(
+                format!("❌ Invalid configuration: {}", error).as_str(),
+            );
+            return 2;
+        }
+    };
+
+    if explain {
+        print_configuration(&config);
+        return 0;
+    }
+
+    match &config.m3u_url {
+        None => {
+            logger.error("❌ Invalid configuration: M3U_URL is not set");
+            return 2;
+        }
+        Some(url) => {
+            // BRIEF known-risk 2: https is never silently downgraded.
+            if url.starts_with("https://") {
+                logger.error(
+                    "❌ Invalid configuration: M3U_URL must use http:// (https:// is not supported)",
+                );
+                return 2;
+            }
+        }
+    }
+
+    let emby = Emby::new(&config, &logger);
+
+    if once {
+        let mut fs = Fs::new();
+        return match run_cycle(&logger, &config, &emby, &mut fs) {
+            Ok(()) => 0,
+            Err(error) => {
+                logger.error(format!("❌ Error: {}", error).as_str());
+                1
+            }
+        };
+    }
+
+    logger.info("Starting M3U to STRM converter");
+    let mut failures = 0u32;
+    loop {
+        // A fresh filesystem cache per pass: a long-lived container must
+        // notice changes made outside of it between passes.
+        let mut fs = Fs::new();
+        match run_cycle(&logger, &config, &emby, &mut fs) {
+            Ok(()) => {
+                failures = 0;
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                logger.error(format!("❌ Error: {}", error).as_str());
+            }
+        }
+
+        if config.interval_seconds <= 0 {
+            break;
+        }
+        let wait = next_wait(config.interval_seconds as u64, failures);
+        if failures > 1 {
+            logger.warning(
+                format!("⚠️ {} passes failed in a row, slowing down", failures).as_str(),
+            );
+        }
+        logger.info(
+            format!("Waiting {} seconds until next update...", wait).as_str(),
+        );
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+    }
+
+    0
+}
+
+fn shown(value: &Option<String>) -> String {
+    match value {
+        Some(text) => text.clone(),
+        None => String::from("(not set)"),
+    }
+}
+
+fn yes_no(value: bool) -> String {
+    if value {
+        String::from("true")
+    } else {
+        String::from("false")
+    }
+}
+
+fn join_codes(codes: &Vec<String>) -> String {
+    let mut joined = String::new();
+    let mut i = 0usize;
+    while i < codes.len() {
+        if i > 0 {
+            joined.push_str(",");
+        }
+        joined.push_str(codes[i].as_str());
+        i = i + 1;
+    }
+    joined
+}
+
+fn print_configuration(config: &Config) {
+    out("Resolved configuration:\n");
+    out(format!("  M3U_URL              = {}\n", shown(&config.m3u_url)).as_str());
+    out(format!("  EMBY_SERVER_URL      = {}\n", shown(&config.emby_server_url)).as_str());
+    let key_text = match &config.emby_api_key {
+        Some(_) => String::from("(set)"),
+        None => String::from("(not set)"),
+    };
+    out(format!("  EMBY_API_KEY         = {}\n", key_text).as_str());
+    out(
+        format!("  Emby integration     = {}\n", config.emby_enabled()).as_str(),
+    );
+    out(format!("  movies_dir           = {}\n", config.movies_dir).as_str());
+    out(format!("  series_dir           = {}\n", config.series_dir).as_str());
+    out(format!("  livetv_dir           = {}\n", config.livetv_dir).as_str());
+    out(format!("  tmp_playlist         = {}\n", config.tmp_playlist).as_str());
+    out(
+        format!("  REMOVE_FILES         = {}\n", yes_no(config.remove_files)).as_str(),
+    );
+    out(
+        format!("  REMOVE_ORPHANED      = {}\n", yes_no(config.remove_orphaned)).as_str(),
+    );
+    out(
+        format!("  MAX_ORPHAN_PERCENT   = {}\n", config.max_orphan_percent).as_str(),
+    );
+    out(
+        format!("  INTERVAL_SECONDS     = {}\n", config.interval_seconds).as_str(),
+    );
+    out(
+        format!("  MAX_ITEMS_PER_RUN    = {}\n", config.max_items_per_run).as_str(),
+    );
+    out(
+        format!("  M3U_CACHE_HOURS      = {}\n", config.m3u_cache_hours).as_str(),
+    );
+    out(
+        format!("  MEDIA_URL_BASE       = {}\n", shown(&config.media_url_base)).as_str(),
+    );
+    let timeout_text = match &config.playlist_read_timeout_seconds {
+        Some(seconds) => seconds.to_string(),
+        None => format!("{} (default)", PLAYLIST_READ_TIMEOUT_SECONDS),
+    };
+    out(
+        format!("  PLAYLIST_READ_TIMEOUT_SECONDS = {}\n", timeout_text).as_str(),
+    );
+    out(
+        format!("  EMBY_MOVIES_PATH     = {}\n", shown(&config.emby_movies_path)).as_str(),
+    );
+    out(
+        format!("  EMBY_SERIES_PATH     = {}\n", shown(&config.emby_series_path)).as_str(),
+    );
+    out(
+        format!("  EMBY_LIVETV_PATH     = {}\n", shown(&config.emby_livetv_path)).as_str(),
+    );
+    let rule = config.country_rule();
+    let codes = rule.codes();
+    let codes_text = if codes.len() == 0 {
+        String::new()
+    } else {
+        format!("({})", join_codes(&codes))
+    };
+    out(
+        format!("  country filter       = {} {}\n", rule.label(), codes_text).as_str(),
+    );
+}
