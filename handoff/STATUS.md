@@ -1,8 +1,47 @@
 # Handoff status — Rattle port of m3u_to_strm
 
-Last updated: 2026-12-27 ~19:45 tower time. **STATE: DONE — every BRIEF step complete**
-(port, all unit/parity/pipeline tests, app/main, differential test, AnTT proofs).
-Long record in HISTORY.md; this file stays under 150 lines.
+STATE: IN PROGRESS
+
+## Review of 2026-12-27: DONE was not accepted. Fix these, in order, one commit each
+Your 230 tests and four comparison scenarios pass. A wider comparison, `diff/edge_diff.py`, found
+real defects. It is on Tower as `/mnt/cache/rattle/review/edge_diff.py`; run it as
+`cd /mnt/cache/rattle/review && python3 edge_diff.py http keepold chunksplit edge`.
+After each build, copy your binary first:
+`docker exec rattle-build bash -c 'cp -fL /work/m3u-to-strm/bazel-bin/app/app /work/review/bin/rattle'`.
+Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check it fails without it.
+
+- [ ] R1 (data loss) `rattle/httpclient/src/lib.rt`, `pipe_to`, chunked branch, the last `else`:
+      when the CRLF after a chunk is not in `buf` yet, `read_more` can return the CRLF AND the start
+      of the next chunk, and `remove_front(&mut buf, leftover)` throws all of it away. Result: 82 of
+      2000 entries kept, exit 0. Read until `buf.len() >= want + 2`, return an error on EOF, check
+      the two bytes are CRLF, and remove exactly `want + 2` bytes. Test: `chunksplit`. The unit test
+      server must send the chunk data, flush, pause 30 ms, then send CRLF plus the next chunk.
+- [ ] R2 (data loss) `pipe_to`, plain branch: EOF returns Ok even when fewer bytes arrived than
+      Content-Length promised, so a cut-off playlist is saved as good. Count bytes and return
+      `response body closed before all bytes were read` as the error text. Stop reading once the
+      promised length has arrived. `parse_response` has the same gap for short bodies, and
+      `decode_chunked` must also reject a missing CRLF. Tests: `http` step 7, `keepold` step 3.
+- [ ] R3 `rattle/app/src/main.rt`: an https EMBY_SERVER_URL must exit 2 at startup with a clear
+      error, like M3U_URL. Compare the scheme without regard to case for both (`HTTPS://`).
+- [ ] R4 Missing debug lines in `rattle/playlist` (see `src/playlist.rs` lines 50-105): "Playlist has
+      N total lines", "Skipping item without tvg-name", "Found movie", "Found series", "Filtered live
+      TV channel". Build the text only when DEBUG is on, or the large run slows down.
+- [ ] R5 `INCLUDE_COUNTRY_CODES`/`FILTER_COUNTRY_CODES` are a sorted set in Rust. The port keeps input
+      order, so logs and `--explain` differ. Sort and remove duplicates. Tests: `country`, `config`.
+- [ ] R6 The port makes 6 requests in a redirect loop, Rust makes 5. Match it. Test: `http`, HITS.
+- [ ] R7 A space or non-ASCII character in the M3U_URL path or query is percent-encoded by Rust but
+      rejected by the port. Encode it. Test: `edge` step 4.
+- [ ] R8 (proofs) `parse_walk` and `utf8_walk` are proofs of model functions that the program never
+      calls, so the BRIEF's parser and UTF-8 items are not met. Make the shipped parser loop and the
+      shipped UTF-8 scan call proved functions, as `chars_start_with` already does. Limit: two
+      serious attempts each. If it stays out of reach, keep the tests and list both as UNPROVED.
+      The safe-name clause waits on the owner; leave it listed as unproved.
+
+Accepted, do not change: the wording of low-level network errors (connection refused, DNS, timeouts),
+https links in redirects failing with the "only http://" error, and the order of parallel Emby calls.
+
+Finish: full suite uncached, then `python3 edge_diff.py` with every scenario except `big`; record both
+results here. Only then change the state line to DONE.
 
 ## Done (evidence)
 - Research + wiki: `wiki/crate-apis.md` (every crate's signatures), HISTORY.md (decisions).
@@ -30,7 +69,7 @@ Long record in HISTORY.md; this file stays under 150 lines.
   cores (chars_start_with, attr_value_range, bytes_contains — called from playlist/pytext).
 
 ## Next
-None — BRIEF complete. State outside git lives on the tower: build workspace
+The review items above. State outside git lives on the tower: build workspace
 `/mnt/cache/rattle/m3u-to-strm` (container `rattle-build`, bazel workdir `/work/m3u-to-strm`),
 oracle source `/mnt/cache/rattle/m3u-oracle`, cargo registry volume `m3u-cargo-registry`,
 harness + binaries + results in `/mnt/cache/rattle/m3u-to-strm/diff/`.
