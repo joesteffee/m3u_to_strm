@@ -124,6 +124,25 @@ fn sorted_by_name(entries: &Vec<Entry>) -> Vec<Entry> {
     current
 }
 
+/// Position of `name` in a name-sorted listing (binary search with
+/// `name_lt`, the ordering every cached listing is kept in). Returns the
+/// index to use — a match when `found`, else the insertion point. Names
+/// are unique inside one directory, so this answers exactly what the
+/// oracle's linear `find` answers.
+fn sorted_search(kids: &Vec<Entry>, name: &str) -> (usize, bool) {
+    let mut lo = 0usize;
+    let mut hi = kids.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if name_lt(&kids[mid].name, name) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, lo < kids.len() && kids[lo].name == name)
+}
+
 /// `str::ends_with`, hand-rolled (byte-wise suffix compare).
 fn has_suffix(text: &str, suffix: &str) -> bool {
     let t = text.as_bytes();
@@ -261,12 +280,12 @@ impl Fs {
             Some(kids) => kids,
             None => return None,
         };
-        let mut i = 0;
-        while i < kids.len() {
-            if kids[i].name == name {
-                return Some(entry_copy(&kids[i]));
-            }
-            i += 1;
+        // Binary search: listings are name-sorted, so the oracle's linear
+        // `find` and this answer identically — but without the O(n) scan
+        // per lookup on big root listings.
+        let (pos, found) = sorted_search(&kids, name.as_str());
+        if found {
+            return Some(entry_copy(&kids[pos]));
         }
         None
     }
@@ -511,22 +530,20 @@ impl Fs {
             if state == 2 {
                 match kids_owned {
                     Some(kids) => {
-                        let mut found = false;
-                        let mut i = 0;
-                        while i < kids.len() {
-                            if kids[i].name == name {
-                                found = true;
-                            }
-                            i += 1;
-                        }
+                        // The listing is name-sorted and names are unique,
+                        // so "found?" and the insertion point come from one
+                        // binary search, and the insert keeps the listing
+                        // sorted without a re-sort (the oracle pushes and
+                        // re-sorts; on a near-sorted big listing that is the
+                        // whole cost of a run).
+                        let (pos, found) = sorted_search(&kids, name.as_str());
                         if !found {
                             let mut updated = entries_copy(&kids);
-                            updated.push(Entry {
+                            updated.insert(pos, Entry {
                                 name,
                                 is_dir: node_is_dir,
                             });
-                            let sorted = sorted_by_name(&updated);
-                            self.children.insert(parent_buf.clone(), Some(Arc::new(sorted)));
+                            self.children.insert(parent_buf.clone(), Some(Arc::new(updated)));
                         }
                     }
                     None => {}
@@ -534,23 +551,11 @@ impl Fs {
             }
             if state == 1 {
                 // Negative cache: drop it so the next lookup re-reads.
-                let mut kept: HashMap<PathBuf, Option<Children>> = HashMap::new();
-                for key in self.children.keys() {
-                    if key != &parent_buf {
-                        match self.children.get(key) {
-                            Some(kids_opt) => match kids_opt {
-                                Some(kids) => {
-                                    kept.insert(key.clone(), Some(kids.clone()));
-                                }
-                                None => {
-                                    kept.insert(key.clone(), None);
-                                }
-                            },
-                            None => {}
-                        }
-                    }
-                }
-                self.children = kept;
+                // O(1) `remove`, exactly like the oracle's
+                // `self.children.remove(parent)`. (Rebuilding the whole map
+                // here instead was quadratic on large playlists: every
+                // negative ancestor answer cost O(cached entries).)
+                self.children.remove(&parent_buf);
             }
             node = parent_buf;
             node_is_dir = true;
