@@ -492,6 +492,44 @@ pub fn contains_code(codes: &Vec<String>, code: &str) -> bool {
     false
 }
 
+/// Whether `url` uses the `https://` scheme. A URL scheme is case-insensitive,
+/// so `HTTPS://` and `HtTpS://` count too (R3). Reuses the crate's ASCII
+/// uppercase helper: the ASCII scheme prefix folds to `HTTPS://`, and
+/// non-ASCII passes through unchanged, so it can never form the prefix.
+pub fn uses_https(url: &str) -> bool {
+    upper_ascii(url).starts_with("HTTPS://")
+}
+
+/// The startup https rejection (BRIEF known-risk 2, extended by R3): the first
+/// of the two URL settings that uses the https scheme, with the message `main`
+/// logs before exiting 2. `M3U_URL` is checked first, then `EMBY_SERVER_URL`;
+/// `None` means both are acceptable (or unset). The scheme comparison is
+/// case-insensitive (see `uses_https`).
+pub fn reject_https_urls(
+    m3u_url: &Option<String>,
+    emby_server_url: &Option<String>,
+) -> Option<String> {
+    let m3u_https = match m3u_url {
+        Some(url) => uses_https(url.as_str()),
+        None => false,
+    };
+    if m3u_https {
+        return Some(String::from(
+            "M3U_URL must use http:// (https:// is not supported)",
+        ));
+    }
+    let emby_https = match emby_server_url {
+        Some(url) => uses_https(url.as_str()),
+        None => false,
+    };
+    if emby_https {
+        return Some(String::from(
+            "EMBY_SERVER_URL must use http:// (https:// is not supported)",
+        ));
+    }
+    None
+}
+
 // ---------------------------------------------------------------- tests
 
 #[test]
@@ -542,6 +580,67 @@ fn empty_lists_behave_as_the_oracle_logic_does() {
     let exc = CountryRule::Exclude(vec![]);
     if filtered_by_country("US|News", &exc) {
         panic!("Exclude([]) should not filter US|News");
+    }
+}
+
+#[test]
+fn uses_https_folds_the_scheme_case() {
+    if !uses_https("https://example.com") {
+        panic!("https:// must be detected");
+    }
+    if !uses_https("HTTPS://example.com") {
+        panic!("HTTPS:// must be detected (case-insensitive)");
+    }
+    if !uses_https("HtTpS://example.com") {
+        panic!("HtTpS:// must be detected (case-insensitive)");
+    }
+    if uses_https("http://example.com") {
+        panic!("http:// must not be https");
+    }
+    if uses_https("ftp://example.com") {
+        panic!("ftp:// must not be https");
+    }
+    if uses_https("") {
+        panic!("the empty string must not be https");
+    }
+    if uses_https("httpsx://example.com") {
+        panic!("a scheme that merely starts with https must not match");
+    }
+}
+
+#[test]
+fn reject_https_urls_covers_both_settings() {
+    let none_url: Option<String> = None;
+    let m3u_https = Some(String::from("https://x"));
+    match reject_https_urls(&m3u_https, &none_url) {
+        Some(_) => {}
+        None => panic!("an https M3U_URL must be rejected"),
+    }
+    let emby_https = Some(String::from("https://y"));
+    match reject_https_urls(&none_url, &emby_https) {
+        Some(_) => {}
+        None => panic!("an https EMBY_SERVER_URL must be rejected"),
+    }
+    let emby_mixed = Some(String::from("HTTPS://y"));
+    match reject_https_urls(&none_url, &emby_mixed) {
+        Some(_) => {}
+        None => panic!("an HTTPS EMBY_SERVER_URL must be rejected (case-insensitive)"),
+    }
+    let m3u_ok = Some(String::from("http://x"));
+    let emby_ok = Some(String::from("http://y"));
+    match reject_https_urls(&m3u_ok, &emby_ok) {
+        Some(_) => panic!("http URLs must be accepted"),
+        None => {}
+    }
+    // M3U_URL is reported first when both are https.
+    let both = Some(String::from("https://x"));
+    match reject_https_urls(&both, &both) {
+        Some(text) => {
+            if text.as_str() != "M3U_URL must use http:// (https:// is not supported)" {
+                panic!("M3U_URL must be reported first");
+            }
+        }
+        None => panic!("https URLs must be rejected"),
     }
 }
 

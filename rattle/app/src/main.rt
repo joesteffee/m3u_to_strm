@@ -15,9 +15,10 @@
 //     an explicit `Logger` (runner port deviation 1), so main owns one and
 //     passes it to `run_cycle`/`Emby::new`.
 //  4. `Emby::new` takes `(config, logger)` in the ported emby crate.
-//  5. BRIEF known-risk 2: an `https://` M3U_URL is rejected here at startup
-//     with a clear error (exit 2). The oracle only fails when the fetch runs;
-//     the message below is new (the oracle has no such path).
+//  5. BRIEF known-risk 2: an `https://` M3U_URL or EMBY_SERVER_URL is rejected
+//     here at startup with a clear error (exit 2); the scheme is compared
+//     case-insensitively (R3). The oracle only fails when the fetch runs; the
+//     message below is new (the oracle has no such path).
 //  6. `CountryRule::label`/`codes` return `String`/`Vec<String>` (config
 //     crate deviation), so the country-filter line joins with a local loop
 //     instead of `Vec::join`.
@@ -29,6 +30,7 @@
 
 use config::build;
 use config::Config;
+use config::reject_https_urls;
 use emby::Emby;
 use fsx::Fs;
 use http::PLAYLIST_READ_TIMEOUT_SECONDS;
@@ -104,15 +106,16 @@ fn main() -> u8 {
             logger.error("❌ Invalid configuration: M3U_URL is not set");
             return 2;
         }
-        Some(url) => {
-            // BRIEF known-risk 2: https is never silently downgraded.
-            if url.starts_with("https://") {
-                logger.error(
-                    "❌ Invalid configuration: M3U_URL must use http:// (https:// is not supported)",
-                );
-                return 2;
-            }
+        Some(_) => {}
+    }
+    // BRIEF known-risk 2 (R3): https is never silently downgraded. The scheme
+    // is compared case-insensitively and EMBY_SERVER_URL is rejected too.
+    match reject_https_urls(&config.m3u_url, &config.emby_server_url) {
+        Some(message) => {
+            logger.error(format!("❌ Invalid configuration: {}", message).as_str());
+            return 2;
         }
+        None => {}
     }
 
     let emby = Emby::new(&config, &logger);

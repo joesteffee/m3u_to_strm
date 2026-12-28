@@ -34,7 +34,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
       `response body closed before all bytes were read` as the error text. Stop reading once the
       promised length has arrived. `parse_response` has the same gap for short bodies, and
       `decode_chunked` must also reject a missing CRLF. Tests: `http` step 7, `keepold` step 3.
-- [ ] R3 `rattle/app/src/main.rt`: an https EMBY_SERVER_URL must exit 2 at startup with a clear
+- [x] R3 `rattle/app/src/main.rt`: an https EMBY_SERVER_URL must exit 2 at startup with a clear
       error, like M3U_URL. Compare the scheme without regard to case for both (`HTTPS://`).
 - [ ] R4 Missing debug lines in `rattle/playlist` (see `src/playlist.rs` lines 50-105): "Playlist has
       N total lines", "Skipping item without tvg-name", "Found movie", "Found series", "Filtered live
