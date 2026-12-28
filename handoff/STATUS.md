@@ -23,7 +23,7 @@ After each build, copy your binary first:
 `docker exec rattle-build bash -c 'cp -fL /work/m3u-to-strm/bazel-bin/app/app /work/review/bin/rattle'`.
 Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check it fails without it.
 
-- [ ] R1 (data loss) `rattle/httpclient/src/lib.rt`, `pipe_to`, chunked branch, the last `else`:
+- [x] R1 (data loss) `rattle/httpclient/src/lib.rt`, `pipe_to`, chunked branch, the last `else`:
       when the CRLF after a chunk is not in `buf` yet, `read_more` can return the CRLF AND the start
       of the next chunk, and `remove_front(&mut buf, leftover)` throws all of it away. Result: 82 of
       2000 entries kept, exit 0. Read until `buf.len() >= want + 2`, return an error on EOF, check

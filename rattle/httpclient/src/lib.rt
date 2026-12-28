@@ -1209,23 +1209,28 @@ impl OpenStream {
                 Ok(_) => {}
                 Err(e) => return Err(ClientError::new(format!("{}", e))),
             }
-            // chunk data is followed by CRLF — consume both
-            if buf.len() >= want + 2 {
-                remove_front(&mut buf, want + 2);
-            } else {
-                remove_front(&mut buf, want);
-                let mut guard = 0usize;
-                while buf.len() < 2 && guard < 2 {
-                    match read_more(&mut self.stream, &mut buf) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => return Err(e),
+            // chunk data is followed by CRLF — consume both. The CRLF may
+            // not have arrived yet, and a single read can return the CRLF
+            // *and* the start of the next chunk, so keep reading until
+            // want + 2 bytes are present, verify the two bytes are CRLF,
+            // then remove exactly that much (never a byte more).
+            while buf.len() < want + 2 {
+                match read_more(&mut self.stream, &mut buf) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(ClientError::new(
+                            "chunked: missing CRLF after chunk data".to_string(),
+                        ))
                     }
-                    guard = guard + 1;
+                    Err(e) => return Err(e),
                 }
-                let leftover = buf.len();
-                remove_front(&mut buf, leftover);
             }
+            if buf[want] != b'\r' || buf[want + 1] != b'\n' {
+                return Err(ClientError::new(
+                    "chunked: missing CRLF after chunk data".to_string(),
+                ));
+            }
+            remove_front(&mut buf, want + 2);
         }
     }
 }
@@ -1610,6 +1615,76 @@ fn open_stream_dechunks_chunked_body() {
     if !os.chunked {
         panic!("expected chunked");
     }
+    let mut sink = MemSink { data: Vec::new() };
+    match os.pipe_to(&mut sink) {
+        Ok(_) => {}
+        Err(e) => panic!("pipe failed: {}", e.message()),
+    }
+    let s = match String::from_utf8(sink.data) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if s.as_str() != "hello world" {
+        panic!("body mismatch: {}", s.as_str());
+    }
+}
+
+#[test]
+fn open_stream_pipe_to_survives_split_crlf() {
+    // chunksplit (edge_diff R1): the server sends the chunk data, flushes,
+    // pauses 30 ms, then sends the CRLF together with the start of the next
+    // chunk. The old code removed the data and then threw the whole next
+    // read away, losing the following chunk (82 of 2000 entries kept). The
+    // fix reads until want + 2 bytes are present and removes exactly that.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let other = match listener.try_clone() {
+        Ok(l) => l,
+        Err(_) => panic!("listener try_clone failed"),
+    };
+    thread::spawn(move || {
+        match other.accept() {
+            Ok((mut stream, _peer)) => {
+                match stream.read(&mut [0; 8192]) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                let mut first = String::new();
+                first.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+                first.push_str("5\r\nhello");
+                let first_bytes = resp_bytes(first.as_str());
+                match stream.write_all(&first_bytes[..]) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                match stream.flush() {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                thread::sleep(Duration::from_millis(30));
+                let mut rest = String::new();
+                rest.push_str("\r\n6\r\n world");
+                rest.push_str("\r\n0\r\n\r\n");
+                let rest_bytes = resp_bytes(rest.as_str());
+                match stream.write_all(&rest_bytes[..]) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                match stream.shutdown(Shutdown::Both) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+    });
+    let url = build_url(port, "/live/x.ts");
+    let extra: Vec<Header> = Vec::new();
+    let mut os = match open_stream(url.as_str(), 5, &extra) {
+        Ok(o) => o,
+        Err(e) => panic!("open failed: {}", e.message()),
+    };
     let mut sink = MemSink { data: Vec::new() };
     match os.pipe_to(&mut sink) {
         Ok(_) => {}
