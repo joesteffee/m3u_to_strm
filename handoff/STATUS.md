@@ -39,7 +39,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
 - [x] R4 Missing debug lines in `rattle/playlist` (see `src/playlist.rs` lines 50-105): "Playlist has
       N total lines", "Skipping item without tvg-name", "Found movie", "Found series", "Filtered live
       TV channel". Build the text only when DEBUG is on, or the large run slows down.
-- [ ] R5 `INCLUDE_COUNTRY_CODES`/`FILTER_COUNTRY_CODES` are a sorted set in Rust. The port keeps input
+- [x] R5 `INCLUDE_COUNTRY_CODES`/`FILTER_COUNTRY_CODES` are a sorted set in Rust. The port keeps input
       order, so logs and `--explain` differ. Sort and remove duplicates. Tests: `country`, `config`.
 - [ ] R6 The port makes 6 requests in a redirect loop, Rust makes 5. Match it. Test: `http`, HITS.
 - [ ] R7 A space or non-ASCII character in the M3U_URL path or query is percent-encoded by Rust but

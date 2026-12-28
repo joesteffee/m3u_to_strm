@@ -296,10 +296,10 @@ fn parse_base_url(env: &Vec<Named>, key: &str) -> Result<Option<String>, String>
 
 /// The oracle's `codes` closure:
 /// `set(code.strip().upper() for code in value.split(",") if code.strip())`.
-/// Collected into a `Vec` with manual dedup (the oracle uses a `BTreeSet`,
-/// which also sorts; the sorted order is only for deterministic log output in
-/// the not-yet-ported runner, and `filtered_by_country` is order-independent,
-/// so dedup-without-sort is behaviourally identical here).
+/// Collected into a `Vec`, deduped, then sorted: the oracle keeps these in a
+/// `BTreeSet`, so its logs and `--explain` list the codes in sorted order. The
+/// runner is ported now, so the port must reproduce that order (R5);
+/// `filtered_by_country` itself is order-independent.
 fn parse_codes(env: &Vec<Named>, key: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     match lookup(env, key) {
@@ -322,6 +322,7 @@ fn parse_codes(env: &Vec<Named>, key: &str) -> Vec<String> {
                     }
                 }
             }
+            out.sort();
             out
         }
     }
@@ -740,6 +741,25 @@ fn country_codes_are_trimmed_uppercased_and_deduped() {
     }
     if !cfg.filter_country_codes.is_empty() {
         panic!("FILTER_COUNTRY_CODES=, should give an empty list");
+    }
+}
+
+#[test]
+fn country_codes_are_sorted_like_the_oracle_btreeset() {
+    // R5: the oracle keeps these in a BTreeSet, so its logs and --explain list
+    // them in sorted order. The port must not leak input order through.
+    let cfg = build_in(&env_of(&[("INCLUDE_COUNTRY_CODES", "US, gb, FR")])).unwrap();
+    if cfg.include_country_codes.len() != 3 {
+        panic!("expected 3 include codes, got {}", cfg.include_country_codes.len());
+    }
+    if cfg.include_country_codes[0].as_str() != "FR" {
+        panic!("include codes must be sorted: first must be FR");
+    }
+    if cfg.include_country_codes[1].as_str() != "GB" {
+        panic!("include codes must be sorted: second must be GB");
+    }
+    if cfg.include_country_codes[2].as_str() != "US" {
+        panic!("include codes must be sorted: third must be US");
     }
 }
 
