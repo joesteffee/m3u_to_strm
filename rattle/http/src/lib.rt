@@ -428,12 +428,17 @@ fn open_following(url: &str, timeout_secs: u64) -> Result<(OpenStream, String), 
                 // goes back to the caller (deviation 5).
                 return Ok((opened, current));
             }
+            // Count this redirect before testing the cap. ureq stops after
+            // `max_redirects` redirect *responses*, so at the default cap of 5
+            // the loop must end on the fifth request instead of making a sixth.
+            // Incrementing above the test makes `hops` count the redirect
+            // responses received, which is what the cap bounds.
+            hops = hops + 1;
             if hops >= MAX_REDIRECTS {
                 return Err("too many redirects".to_string());
             }
             let next = resolve_location(current.as_str(), loc.as_str());
             current = next;
-            hops = hops + 1;
             continue;
         }
         return Ok((opened, current));
@@ -962,4 +967,33 @@ fn https_is_rejected_with_a_clear_error_and_never_falls_back() {
         Err(_) => {}
     }
     let _ = fs::remove_dir_all(root.as_path());
+}
+
+#[test]
+fn a_redirect_loop_stops_at_the_cap_without_an_extra_request() {
+    // ureq's default cap of 5 stops after five redirect *responses* — five
+    // requests, not six. Serve five redirects to /loop and then a 200: the
+    // port must stop at the cap and report "too many redirects". A loop that
+    // counted hops after the cap test would make a sixth request, collect the
+    // 200, and return Ok instead.
+    let mut responses: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0usize;
+    while i < MAX_REDIRECTS {
+        responses.push(head_response(
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+        ));
+        i = i + 1;
+    }
+    responses.push(ok_response(b"playlist"));
+    let port = spawn_server(responses, MAX_REDIRECTS + 1);
+    let url = format!("http://127.0.0.1:{}/loop", port);
+    let result = open_following(url.as_str(), 5);
+    match result {
+        Ok(_) => panic!("expected a too-many-redirects error"),
+        Err(message) => {
+            if !message.contains("too many redirects") {
+                panic!("unexpected error: {}", message);
+            }
+        }
+    }
 }
