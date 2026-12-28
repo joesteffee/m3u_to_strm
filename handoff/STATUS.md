@@ -42,7 +42,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
 - [x] R5 `INCLUDE_COUNTRY_CODES`/`FILTER_COUNTRY_CODES` are a sorted set in Rust. The port keeps input
       order, so logs and `--explain` differ. Sort and remove duplicates. Tests: `country`, `config`.
 - [x] R6 The port makes 6 requests in a redirect loop, Rust makes 5. Match it. Test: `http`, HITS.
-- [ ] R7 A space or non-ASCII character in the M3U_URL path or query is percent-encoded by Rust but
+- [x] R7 A space or non-ASCII character in the M3U_URL path or query is percent-encoded by Rust but
       rejected by the port. Encode it. Test: `edge` step 4.
 - [ ] R8 (proofs) `parse_walk` and `utf8_walk` are proofs of model functions that the program never
       calls, so the BRIEF's parser and UTF-8 items are not met. Make the shipped parser loop and the

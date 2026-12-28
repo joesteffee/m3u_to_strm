@@ -101,7 +101,10 @@ impl Url {
         let mut i = 0;
         while i < ib.len() {
             let b = ib[i];
-            if b <= 0x20 || b == 0x7f {
+            // Space (0x20) is not a control character. The url crate keeps it and
+            // percent-encodes it in the path/query below, so reject only the C0
+            // controls (< 0x20) and DEL (0x7f).
+            if b < 0x20 || b == 0x7f {
                 return Err(url_err(input, "net/url: invalid control character in URL"));
             }
             i += 1;
@@ -227,13 +230,21 @@ impl Url {
             path2.to_string()
         };
 
+        // Percent-encode the path and query so a space or non-ASCII byte in the
+        // M3U_URL becomes a valid request target instead of being rejected (the
+        // url crate does the same). Existing `%XX` escapes are left alone.
+        let query_field = match &query {
+            Some(q) => Some(encode_target(q.as_str())),
+            None => None,
+        };
+
         Ok(Url {
             scheme: lower_ascii(scheme),
             userinfo: userinfo_field,
             host: host.to_string(),
             port: port,
-            path: path_field,
-            query: query,
+            path: encode_target(path_field.as_str()),
+            query: query_field,
         })
     }
 
@@ -353,6 +364,53 @@ pub fn parse_query(query: &str) -> Vec<QueryPair> {
                 value: String::new(),
             }),
         }
+    }
+    out
+}
+
+/// One uppercase hex digit for a nibble (0..=15), matching the oracle's `{:02X}`.
+fn hex_digit(nibble: u8) -> char {
+    if nibble < 10 {
+        let c = char::from_u32(48 + nibble as u32);
+        match c {
+            Some(ch) => ch,
+            None => '0',
+        }
+    } else {
+        let c = char::from_u32(55 + nibble as u32);
+        match c {
+            Some(ch) => ch,
+            None => 'A',
+        }
+    }
+}
+
+/// Percent-encode the bytes that may not appear raw in a request target: a space
+/// (0x20) and any non-ASCII byte (>= 0x80). The url crate escapes them this way
+/// (space -> `%20`, each UTF-8 byte -> `%XX`); everything else — existing `%XX`
+/// escapes and ordinary path/query characters included — passes through
+/// untouched, so an already-escaped path survives a round trip unchanged.
+fn encode_target(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x20 {
+            out.push('%');
+            out.push('2');
+            out.push('0');
+        } else if b >= 0x80 {
+            out.push('%');
+            out.push(hex_digit(b / 16));
+            out.push(hex_digit(b % 16));
+        } else {
+            match char::from_u32(b as u32) {
+                Some(ch) => out.push(ch),
+                None => {}
+            }
+        }
+        i = i + 1;
     }
     out
 }
@@ -782,5 +840,47 @@ fn control_characters_rejected() {
                 panic!("wrong error: {}", e);
             }
         }
+    }
+}
+
+#[test]
+fn spaces_and_non_ascii_in_path_and_query_are_percent_encoded() {
+    // edge step 4: a space in M3U_URL must be percent-encoded, not rejected.
+    // The url crate turns a space into %20 and each non-ASCII UTF-8 byte into
+    // %XX; an escape that is already present is left alone.
+    let url = match Url::parse("http://127.0.0.1:8080/small?a=b c") {
+        Ok(u) => u,
+        Err(e) => panic!("parse failed: {}", e),
+    };
+    if url.path.as_str() != "/small" {
+        panic!("path: {}", url.path.as_str());
+    }
+    match &url.query {
+        Some(q) => {
+            if q.as_str() != "a=b%20c" {
+                panic!("query: {}", q.as_str());
+            }
+        }
+        None => panic!("query missing"),
+    }
+
+    // Non-ASCII: U+00E9 is UTF-8 C3 A9, so it must become %C3%A9.
+    let mut raw = String::new();
+    raw.push_str("http://h/p?q=");
+    match char::from_u32(0xe9) {
+        Some(ch) => raw.push(ch),
+        None => panic!("e-acute not representable"),
+    }
+    let url2 = match Url::parse(raw.as_str()) {
+        Ok(u) => u,
+        Err(e) => panic!("parse failed: {}", e),
+    };
+    match &url2.query {
+        Some(q) => {
+            if q.as_str() != "q=%C3%A9" {
+                panic!("non-ascii query: {}", q.as_str());
+            }
+        }
+        None => panic!("query missing"),
     }
 }
