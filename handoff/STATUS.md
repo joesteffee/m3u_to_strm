@@ -2,6 +2,19 @@
 
 STATE: IN PROGRESS
 
+## Do this now (read this section first, then edit straight away)
+The last session spent two hours rereading files and changed nothing. Work on ONE item at a time:
+read only the lines named, edit, test, commit, tick the box, then take the next. Do not read the
+BRIEF, HISTORY, the harness or other crates unless an item needs them.
+1. R1: read `rattle/httpclient/src/lib.rt` lines 1106-1230 and 1366-1396. Replace the final
+   `if buf.len() >= want + 2 { .. } else { .. }` with: loop `read_more` while
+   `buf.len() < want + 2` (Ok(false) is an error), check `buf[want]` is CR and `buf[want + 1]` is LF,
+   then `remove_front(&mut buf, want + 2)`. Copy the test style of lines 1592-1626. Test
+   `//httpclient:httpclient_test`, commit.
+2. R2: same function, plain branch, then `parse_response` (310-483) and `decode_chunked` (489-545).
+   Commit.
+3. Then R9, R3, R4, R5, R6, R7, R8, one commit each. Details of every item are below.
+
 ## Review of 2026-12-27: DONE was not accepted. Fix these, in order, one commit each
 Your 230 tests and four comparison scenarios pass. A wider comparison, `diff/edge_diff.py`, found
 real defects. It is on Tower as `/mnt/cache/rattle/review/edge_diff.py`; run it as
@@ -36,6 +49,19 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
       shipped UTF-8 scan call proved functions, as `chars_start_with` already does. Limit: two
       serious attempts each. If it stays out of reach, keep the tests and list both as UNPROVED.
       The safe-name clause waits on the owner; leave it listed as unproved.
+- [ ] R9 (speed at real size: 225,000 entries, three passes; output is identical to Rust).
+      Rust vs port: first 654 s vs 1,133 s, repeat 41 s vs 320 s, removal pass 1,524 s vs 5,509 s.
+      Profiled on 80,000 entries, all in `rattle/fsx/src/lib.rt` unless noted:
+      a) `forget_subtree` (411) rehashes and copies BOTH whole maps for every removed file. This is
+         the removal cost. For a file, `self.contents.remove(path)` and `self.children.remove(path)`
+         are enough. For a directory, collect the matching keys first, then remove only those.
+      b) `note_created` (502) calls `entries_copy` on the whole parent listing for every new file or
+         folder. This is the main cost of the first pass. Insert into the listing in place if the
+         `Arc` can be made unique (take it out of the map, insert, put it back).
+      c) The repeat pass (15.8 s vs 5.8 s at 80,000) spends about a third of its time growing and
+         copying vectors, and 10% in `naming::vm_run`. The caller is NOT known yet: time each phase
+         before changing anything.
+      Keep every cache rule and test. Target: each pass within 2x of Rust. Record the numbers.
 
 Accepted, do not change: the wording of low-level network errors (connection refused, DNS, timeouts),
 https links in redirects failing with the "only http://" error, and the order of parallel Emby calls.
