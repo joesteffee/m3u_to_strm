@@ -62,6 +62,15 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
          copying vectors, and 10% in `naming::vm_run`. The caller is NOT known yet: time each phase
          before changing anything.
       Keep every cache rule and test. Target: each pass within 2x of Rust. Record the numbers.
+      Progress 2026-12-28: (a) and (b) implemented and committed (40a7d26) — forget_subtree now does
+      direct/collect-then-remove (file: two HashMap removes; dir: collect matching keys, then remove
+      only those); note_created takes the listing out of the map and Arc::try_unwrap's it, inserting
+      in place at one binary-search point when the Arc is unique (Entry is #[derive(Drop)], not Clone,
+      so make_mut is unusable) with a copy fallback when shared. //fsx:fsx_test green (contracts +
+      theorems checked); edge_diff removefiles/orphans/repeat all OK (output identical to Rust). Box
+      stays UNCHECKED: the repeat pass (7.8x) misses the 2x target until (c), which says to time each
+      phase before changing anything, and the 225k three-pass `big` benchmark is a ~1-2.5 h run that
+      exceeds the harness timeout=3000 — it needs a dedicated background run.
 
 Accepted, do not change: the wording of low-level network errors (connection refused, DNS, timeouts),
 https links in redirects failing with the "only http://" error, and the order of parallel Emby calls.
