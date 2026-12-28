@@ -29,7 +29,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
       2000 entries kept, exit 0. Read until `buf.len() >= want + 2`, return an error on EOF, check
       the two bytes are CRLF, and remove exactly `want + 2` bytes. Test: `chunksplit`. The unit test
       server must send the chunk data, flush, pause 30 ms, then send CRLF plus the next chunk.
-- [ ] R2 (data loss) `pipe_to`, plain branch: EOF returns Ok even when fewer bytes arrived than
+- [x] R2 (data loss) `pipe_to`, plain branch: EOF returns Ok even when fewer bytes arrived than
       Content-Length promised, so a cut-off playlist is saved as good. Count bytes and return
       `response body closed before all bytes were read` as the error text. Stop reading once the
       promised length has arrived. `parse_response` has the same gap for short bodies, and

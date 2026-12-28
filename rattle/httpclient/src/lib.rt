@@ -465,6 +465,11 @@ fn parse_response(raw: Vec<u8>) -> Result<Response, ClientError> {
                     bi = bi + 1;
                     count = count + 1;
                 }
+                if count < want {
+                    return Err(ClientError::new(
+                        "response body closed before all bytes were read".to_string(),
+                    ));
+                }
             }
             None => {
                 let mut bi = body_start;
@@ -537,9 +542,10 @@ fn decode_chunked(rest: &[u8]) -> Result<Vec<u8>, String> {
             m = m + 1;
         }
         pos = pos + size as usize;
-        if pos + 1 < rest.len() && rest[pos] == b'\r' && rest[pos + 1] == b'\n' {
-            pos = pos + 2;
+        if pos + 2 > rest.len() || rest[pos] != b'\r' || rest[pos + 1] != b'\n' {
+            return Err("chunked: missing CRLF after chunk data".to_string());
         }
+        pos = pos + 2;
     }
     Ok(out)
 }
@@ -1108,9 +1114,47 @@ impl OpenStream {
         W: Write,
     {
         if !self.chunked {
+            // Content-Length, when present, promises an exact body size
+            // (edge_diff R2): stop reading once it has arrived, and fail
+            // if the stream ends short of it — a cut-off body must never
+            // be piped off as good.
+            let mut cl_text = String::new();
+            let mut have_cl = false;
+            match self.header("content-length") {
+                Some(v) => {
+                    cl_text.push_str(v);
+                    have_cl = true;
+                }
+                None => {}
+            }
+            let mut want: Option<usize> = None;
+            if have_cl {
+                match cl_text.trim().parse::<u64>() {
+                    Ok(n) => {
+                        want = Some(n as usize);
+                    }
+                    Err(_) => {
+                        return Err(ClientError::new(
+                            "malformed response: bad Content-Length".to_string(),
+                        ))
+                    }
+                }
+            }
             let mut pending: Vec<u8> = Vec::new();
             let mut li = 0usize;
             while li < self.leftover.len() {
+                let mut full = false;
+                match want {
+                    Some(w) => {
+                        if pending.len() >= w {
+                            full = true;
+                        }
+                    }
+                    None => {}
+                }
+                if full {
+                    break;
+                }
                 pending.push(self.leftover[li]);
                 li = li + 1;
             }
@@ -1121,15 +1165,50 @@ impl OpenStream {
                     Err(e) => return Err(ClientError::new(format!("{}", e))),
                 }
             }
+            let mut count = pending.len();
             let mut tmp = [0u8; 16384];
             loop {
+                let mut stop = false;
+                match want {
+                    Some(w) => {
+                        if count >= w {
+                            stop = true;
+                        }
+                    }
+                    None => {}
+                }
+                if stop {
+                    return Ok(());
+                }
                 match self.stream.read(&mut tmp) {
-                    Ok(0) => return Ok(()),
+                    Ok(0) => {
+                        match want {
+                            Some(_) => {
+                                return Err(ClientError::new(
+                                    "response body closed before all bytes were read"
+                                        .to_string(),
+                                ))
+                            }
+                            None => {
+                                return Ok(());
+                            }
+                        }
+                    }
                     Ok(n) => {
-                        match sink.write_all(&tmp[..n]) {
+                        let mut take = n;
+                        match want {
+                            Some(w) => {
+                                if n > w - count {
+                                    take = w - count;
+                                }
+                            }
+                            None => {}
+                        }
+                        match sink.write_all(&tmp[..take]) {
                             Ok(_) => {}
                             Err(e) => return Err(ClientError::new(format!("{}", e))),
                         }
+                        count = count + take;
                     }
                     Err(e) => return Err(ClientError::new(format!("{}", e))),
                 }
@@ -1696,6 +1775,126 @@ fn open_stream_pipe_to_survives_split_crlf() {
     };
     if s.as_str() != "hello world" {
         panic!("body mismatch: {}", s.as_str());
+    }
+}
+
+#[test]
+fn open_stream_pipe_to_rejects_short_body() {
+    // edge_diff R2: the head promises 10 bytes but only 5 arrive before
+    // the server closes. The old code piped the 5 bytes off as Ok and a
+    // cut-off stream was saved as good; the fix must fail instead.
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+    text.push_str("abcde");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/vod/x.mp4");
+    let extra: Vec<Header> = Vec::new();
+    let mut os = match open_stream(url.as_str(), 5, &extra) {
+        Ok(o) => o,
+        Err(e) => panic!("open failed: {}", e.message()),
+    };
+    let mut sink = MemSink { data: Vec::new() };
+    match os.pipe_to(&mut sink) {
+        Ok(_) => panic!("short body accepted as complete"),
+        Err(e) => {
+            if e.message() != "response body closed before all bytes were read" {
+                panic!("wrong error: {}", e.message());
+            }
+        }
+    }
+}
+
+#[test]
+fn open_stream_pipe_to_stops_at_content_length() {
+    // edge_diff R2: the server sends the 5 promised bytes plus junk and
+    // holds the connection open. The old code piped the junk too (and
+    // would block to timeout with no junk); the fix stops at the promise.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let other = match listener.try_clone() {
+        Ok(l) => l,
+        Err(_) => panic!("listener try_clone failed"),
+    };
+    thread::spawn(move || {
+        match other.accept() {
+            Ok((mut stream, _peer)) => {
+                match stream.read(&mut [0; 8192]) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                let mut text = String::new();
+                text.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+                text.push_str("helloEXTRA");
+                let body = resp_bytes(text.as_str());
+                match stream.write_all(&body[..]) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                match stream.flush() {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                thread::sleep(Duration::from_millis(200));
+                match stream.shutdown(Shutdown::Both) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+    });
+    let url = build_url(port, "/vod/x.mp4");
+    let extra: Vec<Header> = Vec::new();
+    let mut os = match open_stream(url.as_str(), 5, &extra) {
+        Ok(o) => o,
+        Err(e) => panic!("open failed: {}", e.message()),
+    };
+    let mut sink = MemSink { data: Vec::new() };
+    match os.pipe_to(&mut sink) {
+        Ok(_) => {}
+        Err(e) => panic!("pipe failed: {}", e.message()),
+    }
+    let s = match String::from_utf8(sink.data) {
+        Ok(s) => s,
+        Err(_) => panic!("body is not valid utf-8"),
+    };
+    if s.as_str() != "hello" {
+        panic!("body mismatch: {}", s.as_str());
+    }
+}
+
+#[test]
+fn get_rejects_short_content_length_body() {
+    // edge_diff R2: parse_response framed a short body as complete.
+    let mut text = String::new();
+    text.push_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+    text.push_str("abc");
+    let port = spawn_server(one_response(resp_bytes(text.as_str())), 1);
+    let url = build_url(port, "/x");
+    match get(url.as_str(), 5) {
+        Ok(_) => panic!("short body accepted as complete"),
+        Err(e) => {
+            if e.message() != "response body closed before all bytes were read" {
+                panic!("wrong error: {}", e.message());
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_chunked_rejects_missing_crlf() {
+    // edge_diff R2: the CRLF after the first chunk's data is missing; the
+    // old code skipped the check and mis-framed the rest of the stream.
+    let mut text = String::new();
+    text.push_str("5\r\nhello6\r\n world\r\n0\r\n\r\n");
+    let input = resp_bytes(text.as_str());
+    match decode_chunked(&input[..]) {
+        Ok(_) => panic!("missing CRLF accepted"),
+        Err(m) => {
+            if m.as_str() != "chunked: missing CRLF after chunk data" {
+                panic!("wrong error: {}", m);
+            }
+        }
     }
 }
 
