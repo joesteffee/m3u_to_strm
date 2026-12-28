@@ -384,7 +384,7 @@ impl Fs {
             Ok(()) => {}
             Err(err) => return Err(err),
         }
-        self.forget_subtree(path);
+        self.forget_subtree(path, false);
         Ok(())
     }
 
@@ -393,7 +393,7 @@ impl Fs {
     /// does the same, so a failed sweep cannot keep stale answers).
     pub fn remove_dir_all(&mut self, dir: &PathBuf) -> io::Result<()> {
         let result = fs::remove_dir_all(dir.as_path());
-        self.forget_subtree(dir);
+        self.forget_subtree(dir, true);
         result
     }
 
@@ -408,43 +408,39 @@ impl Fs {
     /// Drop every cached answer for `path` and everything under it, then
     /// repair the parent listing (remove the name) so later lookups stay
     /// consistent without a re-read.
-    fn forget_subtree(&mut self, path: &PathBuf) {
-        // contents: rebuild without `path` and everything below it.
-        let mut kept_contents: HashMap<PathBuf, Option<String>> = HashMap::new();
-        for key in self.contents.keys() {
-            if !key.as_path().starts_with(path.as_path()) {
-                match self.contents.get(key) {
-                    Some(text_opt) => match text_opt {
-                        Some(text) => {
-                            kept_contents.insert(key.clone(), Some(text.clone()));
-                        }
-                        None => {
-                            kept_contents.insert(key.clone(), None);
-                        }
-                    },
-                    None => {}
+    fn forget_subtree(&mut self, path: &PathBuf, is_dir: bool) {
+        // Drop `path` and everything below it from both maps. A file has no
+        // subtree, so two direct `remove`s are enough (O(1)); a directory
+        // collects the matching keys first and removes only those, so the
+        // kept entries are never cloned or rehashed the way a full rebuild
+        // of both maps was. Either way no `readdir` is paid here.
+        if is_dir {
+            let mut doomed: Vec<PathBuf> = Vec::new();
+            for key in self.contents.keys() {
+                if key.as_path().starts_with(path.as_path()) {
+                    doomed.push(key.clone());
                 }
             }
-        }
-        self.contents = kept_contents;
-        // children: rebuild without `path` and everything below it.
-        let mut kept_children: HashMap<PathBuf, Option<Children>> = HashMap::new();
-        for key in self.children.keys() {
-            if !key.as_path().starts_with(path.as_path()) {
-                match self.children.get(key) {
-                    Some(kids_opt) => match kids_opt {
-                        Some(kids) => {
-                            kept_children.insert(key.clone(), Some(kids.clone()));
-                        }
-                        None => {
-                            kept_children.insert(key.clone(), None);
-                        }
-                    },
-                    None => {}
+            let mut i = 0;
+            while i < doomed.len() {
+                self.contents.remove(&doomed[i]);
+                i += 1;
+            }
+            let mut doomed_kids: Vec<PathBuf> = Vec::new();
+            for key in self.children.keys() {
+                if key.as_path().starts_with(path.as_path()) {
+                    doomed_kids.push(key.clone());
                 }
             }
+            let mut j = 0;
+            while j < doomed_kids.len() {
+                self.children.remove(&doomed_kids[j]);
+                j += 1;
+            }
+        } else {
+            self.contents.remove(path.as_path());
+            self.children.remove(path.as_path());
         }
-        self.children = kept_children;
         // Parent fix-up: drop the name from the parent's cached listing so
         // `exists`/`is_dir`/`walk_strm` stay consistent without a re-read.
         let parent = path.as_path().parent();
@@ -511,15 +507,14 @@ impl Fs {
                 Some(name_os) => name_os.to_string_lossy().into_owned(),
                 None => break,
             };
-            // 0 = uncached, 1 = negative, 2 = listed (clone out first, the
-            // oracle does the same with `.cloned()`).
+            // 0 = uncached, 1 = negative, 2 = listed. The listing is NOT
+            // cloned out here: an extra owner would defeat the in-place
+            // fast path below.
             let mut state = 0;
-            let mut kids_owned: Option<Children> = None;
             match self.children.get(&parent_buf) {
                 Some(kids_opt) => match kids_opt {
-                    Some(kids) => {
+                    Some(_) => {
                         state = 2;
-                        kids_owned = Some(kids.clone());
                     }
                     None => {
                         state = 1;
@@ -528,23 +523,44 @@ impl Fs {
                 None => {}
             }
             if state == 2 {
-                match kids_owned {
-                    Some(kids) => {
-                        // The listing is name-sorted and names are unique,
-                        // so "found?" and the insertion point come from one
-                        // binary search, and the insert keeps the listing
-                        // sorted without a re-sort (the oracle pushes and
-                        // re-sorts; on a near-sorted big listing that is the
-                        // whole cost of a run).
-                        let (pos, found) = sorted_search(&kids, name.as_str());
-                        if !found {
-                            let mut updated = entries_copy(&kids);
-                            updated.insert(pos, Entry {
-                                name,
-                                is_dir: node_is_dir,
-                            });
+                // Take the listing out of the map so it can be written to
+                // without borrowing the map, then put it back. When this Arc
+                // is the only owner — the common case while a tree is being
+                // built — `try_unwrap` hands over the Vec and the new entry
+                // is inserted in place, which only memmoves the entries
+                // instead of cloning every name (the oracle pushes and
+                // re-sorts a fresh clone; that copy was the first pass's
+                // main cost). When the listing is shared, fall back to the
+                // copy. The listing is name-sorted and names are unique, so
+                // one binary search gives both "found?" and the insertion
+                // point, and the insert keeps it sorted without a re-sort.
+                let taken = self.children.remove(&parent_buf);
+                match taken {
+                    Some(Some(arc)) => match Arc::try_unwrap(arc) {
+                        Ok(mut vec) => {
+                            let (pos, found) = sorted_search(&vec, name.as_str());
+                            if !found {
+                                vec.insert(pos, Entry {
+                                    name,
+                                    is_dir: node_is_dir,
+                                });
+                            }
+                            self.children.insert(parent_buf.clone(), Some(Arc::new(vec)));
+                        }
+                        Err(shared) => {
+                            let mut updated = entries_copy(&shared);
+                            let (pos, found) = sorted_search(&updated, name.as_str());
+                            if !found {
+                                updated.insert(pos, Entry {
+                                    name,
+                                    is_dir: node_is_dir,
+                                });
+                            }
                             self.children.insert(parent_buf.clone(), Some(Arc::new(updated)));
                         }
+                    },
+                    Some(neg) => {
+                        self.children.insert(parent_buf.clone(), neg);
                     }
                     None => {}
                 }
