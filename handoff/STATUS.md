@@ -36,7 +36,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
       `decode_chunked` must also reject a missing CRLF. Tests: `http` step 7, `keepold` step 3.
 - [x] R3 `rattle/app/src/main.rt`: an https EMBY_SERVER_URL must exit 2 at startup with a clear
       error, like M3U_URL. Compare the scheme without regard to case for both (`HTTPS://`).
-- [ ] R4 Missing debug lines in `rattle/playlist` (see `src/playlist.rs` lines 50-105): "Playlist has
+- [x] R4 Missing debug lines in `rattle/playlist` (see `src/playlist.rs` lines 50-105): "Playlist has
       N total lines", "Skipping item without tvg-name", "Found movie", "Found series", "Filtered live
       TV channel". Build the text only when DEBUG is on, or the large run slows down.
 - [ ] R5 `INCLUDE_COUNTRY_CODES`/`FILTER_COUNTRY_CODES` are a sorted set in Rust. The port keeps input
