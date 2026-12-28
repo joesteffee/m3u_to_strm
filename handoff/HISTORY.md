@@ -638,3 +638,51 @@ List unproved items here honestly. IO code is not proved.
   restore afterwards. Keep backups OUT of `proofs/` (only `.antt` files allowed there — a
   stray `.bak` fails `_check_proofs_folder()`); use `/tmp`.
 - `bazel run //probe:probe` → "ALL PASS".
+
+## Step 3 — differential test (2026-12-27, ~19:30 tower) + a real perf bug found and fixed
+
+Harness: `diff/run_diff.py` (tower copy at `/mnt/cache/rattle/m3u-to-strm/diff/`). Oracle built
+with `cargo build --release --locked` in `rust:1-bookworm` (registry cached in volume
+`m3u-cargo-registry`); Rattle binary extracted from `bazel-bin/app/app`. Both run in fresh
+`--net=host` containers against one static playlist server (`http.server` subclass), env
+`M3U_URL/INTERVAL_SECONDS=0/LOG_LEVEL=INFO/M3U_CACHE_HOURS=0`, output tree mounted fresh at
+`/usr/src/app` (the fixed location — there is no env override for it; that cost one debugging
+cycle: first run produced empty trees). Compare: sorted relative paths + sha256 per file,
+normalised logs (timestamps→TS, out-dir→OUT, server→SRV), exit codes. Time = binary wall time
+in-container; peak RSS = `VmHWM` sampled from `/proc` (0 = outlived no sample).
+Scenarios: mixed (3 files), rich (13), empty (0), large (`--large 50000` → 33,335 files).
+Result (`diff/RESULTS.md`, committed): **ALL SCENARIOS MATCH**; large: rust 20.2 s / 48.2 MB
+vs rattle **13.5 s** / 58.5 MB.
+
+**The perf bug.** First large run: rattle 286 s vs rust 17 s. `diff/scale.py` (10k/25k/50k
+probe, reuses `run_diff.serve`) showed per-item cost *growing* with playlist size. Cause:
+`fsx::note_created`'s negative-ancestor branch rebuilt the whole `children` HashMap per created
+file (the no-`retain` workaround over-applied) — quadratic. Fix: `self.children.remove(&parent)`
+— O(1), exactly the oracle's `src/fsx.rs` statement (`HashMap::remove` exists,
+`map.rt:322`). 50k: 286 s → 63.4 s. Remaining growth: `find_file_with_url`'s per-item
+`is_dir` caches the *root* listing (grows to n), and `note_created`'s state-2 branch re-sorted
+that listing per item (hand-rolled merge sort is O(n log n) even on near-sorted input; Rust's
+pdqsort exploits the runs). Fix: `sorted_search` (binary search with `name_lt` — every cached
+listing is name-sorted and names are unique per directory, so it answers exactly what the
+oracle's linear `find` answers) + `Vec::insert` at the found position (no re-sort). 50k:
+63.4 s → **12.1 s**; per-item 0.38 → 0.185 ms flat; full pipeline 13.5 s vs rust 20.2 s.
+fsx tests 7/7 green; behaviour re-verified by the differential (trees still byte-identical).
+Deviations from the oracle are implementation-only (binary search / insert instead of find /
+push+sort); results are identical by uniqueness of names in one directory.
+
+**Utf8Stream proof attempt (BRIEF: "parser and UTF-8 checker terminate and never index out of
+bounds").** Parser side already covered by `parse_walk` (model). For the UTF-8 validator: added
+`loopprobe::utf8_walk` — a `#[total]` core mirroring `http::utf8_prefix` + `seq_ok` (continuation
+check inlined as a nested `j` loop with monotonic `status`, reproducing "first bad byte wins").
+Invariants (`Invariants.antt`): `loop-i: i ≤ length bytes + 3`, measure `length bytes + 3 - i`;
+`loop-j: j ≤ 5`, measure `5 - j` (`need` is literally 2/3/4). Build green on the default tactic.
+Negative control: measure broken to `λ now. now.i` → build failed (3 errors) → restored → green.
+First attempt (separate `seq_walk(bytes, start, need)` core) could NOT be proved: with `start`
+an unbounded argument the `start + j` overflow goal is false (release wrap → in-bounds read of
+the wrong element, no panic) — recorded here as the attempt's failure mode; the nested form ties
+the index to the list length (`bytes_contains` shape) and discharges. NOT wired into `http`
+(the core takes `Vec<u8>`, the shipped scan takes `&[u8]`; the shipped code keeps the same
+guards by construction and is pinned by the http crate's 15 tests incl. the 21 MB streaming
+download) — same standard as `parse_walk`: model proof + tests, honestly labelled.
+
+Suite after all of the above: 15/15 targets, **230 tests**, uncached.
