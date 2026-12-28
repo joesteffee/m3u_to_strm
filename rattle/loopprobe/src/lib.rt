@@ -113,6 +113,69 @@ pub fn bytes_contains(hay: std::vec::Vec<u8>, needle: std::vec::Vec<u8>) -> bool
     false
 }
 
+/// Index-only core of the `http` crate's UTF-8 validator: the scan of
+/// `utf8_prefix` including `seq_ok`'s continuation-byte check, with the slice
+/// taken as a `Vec<u8>` exactly like every other proved core here (the
+/// `&[u8]` the real function receives is the chunk buffer the caller already
+/// owns). Branches, steps, guards and early exits mirror `http::utf8_prefix`
+/// and `http::seq_ok`; the continuation check is inlined as the nested `j`
+/// loop (the shipped `seq_ok` returns on the first bad byte, which the
+/// monotonic `status` reproduces), because a standalone proved core taking an
+/// unbounded `start: usize` argument cannot discharge the `start + j`
+/// overflow goal — with `i` tied to the list length by `loop-i`, the nested
+/// form can (the `bytes_contains` shape).
+///
+/// `i` steps by 1, 2, 3 or 4, so the invariant allows `len + 3` at the loop
+/// head (worst case: enter at `len - 1`, take the 4-byte branch). The 2/3/4
+/// steps only run after the sequence checked out in bounds, so `i` in fact
+/// never passes `len` — but that fact needs a contract on the nested check's
+/// outcome, which this crate does not state; the loose bound is what the
+/// default tactic discharges. The inner `j` runs at most `need - 1 <= 3`
+/// times (`need` is literally 2, 3 or 4), hence `j <= 5`.
+#[total]
+pub fn utf8_walk(bytes: std::vec::Vec<u8>) -> (usize, bool) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 128 {
+            i += 1;
+        } else if (b >= 194 && b <= 223) || (b >= 224 && b <= 239) || (b >= 240 && b <= 244) {
+            let need = if b >= 194 && b <= 223 {
+                2
+            } else if b >= 224 && b <= 239 {
+                3
+            } else {
+                4
+            };
+            let mut j = 1usize;
+            let mut status = 0usize;
+            while j < need {
+                if status == 0 {
+                    if i + j >= bytes.len() {
+                        status = 1;
+                    } else {
+                        let c = bytes[i + j];
+                        if c < 128 || c > 191 {
+                            status = 2;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if status == 1 {
+                return (i, true);
+            }
+            if status == 2 {
+                return (i, false);
+            }
+            i += need;
+        } else {
+            return (i, false);
+        }
+    }
+    (i, false)
+}
+
 /// Index-walk skeleton of the `playlist::parse` line loop. MODEL ONLY — this
 /// proves the index-walk arithmetic in isolation; it is NOT a proof of the real
 /// `parse` loop, which is not `#[total]` (its body builds `String`/`Vec` and

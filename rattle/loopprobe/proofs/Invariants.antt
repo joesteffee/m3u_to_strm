@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.loopprobe.crate.given use chars_start_with-given, attr_value_range-given, bytes_contains-given, parse_walk-given
+from Rattle.loopprobe.crate.given use chars_start_with-given, attr_value_range-given, bytes_contains-given, parse_walk-given, utf8_walk-given
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
 from native.List use length
 
@@ -52,4 +52,20 @@ abbrev pub parse_walk {𝓁} : parse_walk-given {𝓁, _}
 parse_walk = record {
   loop-index = λ now. now.index ≤ length now.lines + 1;
   loop-index-measure = λ now. length now.lines + 1 - now.index;
+}
+
+-- `utf8_walk` is the http crate's UTF-8 validator scan (the proved core of
+-- `http::utf8_prefix` + `http::seq_ok`, the continuation check inlined as the
+-- nested `j` loop). The outer loop variable `i` steps by 1, 2, 3 or 4, so the
+-- invariant allows `len + 3` at the loop head; the measure `len + 3 - i`
+-- strictly decreases. The `bytes[i]` read is guarded by the loop condition
+-- `i < length bytes`; the `bytes[i + j]` read is guarded by the explicit
+-- `i + j >= length bytes` branch. The inner `j` is bounded by `need`, which
+-- the branch chain makes 2, 3 or 4, hence `j <= 5` and measure `5 - j`.
+abbrev pub utf8_walk {𝓁} : utf8_walk-given {𝓁, _}
+utf8_walk = record {
+  loop-i = λ now. now.i ≤ length now.bytes + 3;
+  loop-i-measure = λ now. length now.bytes + 3 - now.i;
+  loop-j = λ now. now.j ≤ 5;
+  loop-j-measure = λ now. 5 - now.j;
 }
