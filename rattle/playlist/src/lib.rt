@@ -299,15 +299,28 @@ pub fn series_target(tvg_name: &str) -> (String, String) {
 /// Join `values` with `separator` into one string. The oracle uses
 /// `Vec::join`, which the Rattle library does not provide; this is the
 /// documented replacement (see the header note).
+///
+/// R9(c): the result length is precomputed and the buffer allocated once,
+/// so the join is O(total bytes). The previous `format!`-per-element form
+/// re-copied the whole accumulator on every iteration (O(n^2) bytes),
+/// which cost ~4 s of the 80k-entry repeat pass in the live-TV write.
 pub fn join_strings(values: &Vec<String>, separator: &str) -> String {
-    let mut joined = String::new();
+    let mut total = 0usize;
     let mut i = 0usize;
     while i < values.len() {
-        if i == 0 {
-            joined = String::from(values[i].as_str());
-        } else {
-            joined = format!("{}{}{}", joined, separator, values[i].as_str());
+        total = total + values[i].len();
+        i = i + 1;
+    }
+    if values.len() > 1 {
+        total = total + separator.len() * (values.len() - 1);
+    }
+    let mut joined = String::with_capacity(total);
+    let mut i = 0usize;
+    while i < values.len() {
+        if i != 0 {
+            joined.push_str(separator);
         }
+        joined.push_str(values[i].as_str());
         i = i + 1;
     }
     joined
@@ -653,6 +666,42 @@ fn join_strings_joins_with_the_separator() {
     single.push(String::from("US"));
     if join_strings(&single, ", ").as_str() != "US" {
         panic!("a single value must join without separators");
+    }
+}
+
+#[test]
+fn join_strings_matches_the_reference_join_at_scale() {
+    // R9(c): the O(n) join (precomputed length, one allocation) must be
+    // byte-identical to the old format!-accumulator form, which was the
+    // documented `Vec::join` semantics. 1000 values keep the reference's
+    // quadratic copy cheap inside the test.
+    let mut values: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < 1000 {
+        let name = format!("channel-{}", i);
+        values.push(name);
+        i = i + 1;
+    }
+    let mut expected = String::new();
+    let mut j = 0usize;
+    while j < values.len() {
+        if j == 0 {
+            expected = String::from(values[j].as_str());
+        } else {
+            expected = format!("{}{}{}", expected, ", ", values[j].as_str());
+        }
+        j = j + 1;
+    }
+    let joined = join_strings(&values, ", ");
+    if joined.len() != expected.len() {
+        panic!(
+            "length mismatch: {} vs {}",
+            joined.len(),
+            expected.len()
+        );
+    }
+    if joined.as_str() != expected.as_str() {
+        panic!("the O(n) join must match the reference join byte for byte");
     }
 }
 
