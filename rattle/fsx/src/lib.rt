@@ -791,6 +791,12 @@ fn caches_readdir_and_reads() {
         Err(err) => panic!("remove_file failed: {err}"),
     }
     assert!(!fsx.exists(&dir.join("a.strm")));
+    // The cached text goes with the file: a stale answer would keep a deleted
+    // file's URL alive for the rest of the run.
+    match fsx.read_stripped(&dir.join("a.strm")) {
+        Some(_) => panic!("a removed file must not read back from the cache"),
+        None => {}
+    }
     // removes must not force a re-read
     assert_eq!(fsx.directory_reads(), reads_before_remove);
     assert_eq!(fsx.walk_strm(&dir).len(), 1);
