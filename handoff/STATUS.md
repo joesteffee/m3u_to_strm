@@ -118,6 +118,12 @@ Playlist 2, Emby 37) are exactly edge step 3 + http step 8. Nothing unexplained;
 R9. The reviewer's own run reached `big` (the last scenario), so their harness saw these same
 diffs before the 3000 s timeout — R1-R9 are the flagged subset.
 
+Review 2026-12-28: accepted. Clean checkout, no disk cache, uncached: 15/15 targets, 242 tests (the
+231 above is a miscount), same binary sha256. Breaking a proof measure, a bounds guard and R2, R3, R5,
+R6, R7 and R9(b) each failed the build or a test; R9(a) had no test, so one was added to fsx.
+edge_diff, all scenarios: only the differences listed above. `big`: output identical, Rust vs port
+631 s / 36 s, 40 s / 11 s, 1,145 s / 426 s. Still unproved: the `parse` loop and the safe-name clause.
+
 ## Done (evidence)
 - Research + wiki: `wiki/crate-apis.md` (every crate's signatures), HISTORY.md (decisions).
 - Crates ported + tested — suite **15/15 targets, 230 tests**, uncached 2026-12-27:
