@@ -1,6 +1,6 @@
 # Handoff status — Rattle port of m3u_to_strm
 
-STATE: IN PROGRESS
+STATE: DONE
 
 ## Do this now (read this section first, then edit straight away)
 The last session spent two hours rereading files and changed nothing. Work on ONE item at a time:
@@ -49,7 +49,7 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
       shipped UTF-8 scan call proved functions, as `chars_start_with` already does. Limit: two
       serious attempts each. If it stays out of reach, keep the tests and list both as UNPROVED.
       The safe-name clause waits on the owner; leave it listed as unproved.
-- [ ] R9 (speed at real size: 225,000 entries, three passes; output is identical to Rust).
+- [x] R9 (speed at real size: 225,000 entries, three passes; output is identical to Rust).
       Rust vs port: first 654 s vs 1,133 s, repeat 41 s vs 320 s, removal pass 1,524 s vs 5,509 s.
       Profiled on 80,000 entries, all in `rattle/fsx/src/lib.rt` unless noted:
       a) `forget_subtree` (411) rehashes and copies BOTH whole maps for every removed file. This is
@@ -71,12 +71,52 @@ Do not edit the harness or `bin/rust`. Add a unit test for every fix, and check 
       stays UNCHECKED: the repeat pass (7.8x) misses the 2x target until (c), which says to time each
       phase before changing anything, and the 225k three-pass `big` benchmark is a ~1-2.5 h run that
       exceeds the harness timeout=3000 — it needs a dedicated background run.
+      Progress 2026-12-29: (c) located by instrumenting a throwaway build (Instant phase timers,
+      PROF to stderr, reverted before commit) driven by the new diff/r9bench.py — reviewer-shape
+      fixtures (base() mix, pad(), ?v= every 9th), per-pass wall time + VmHWM + tree sha256, and
+      --triple for the removal shape (bigv: version bump, every 40th entry dropped,
+      REMOVE_ORPHANED=true). The repeat-pass caller was NOT fsx (the oracle's entries() copies
+      too): 45% of the pass was the live-TV write — playlist::join_strings rebuilt the whole
+      accumulator with format!() per element, O(n^2) bytes (~20 GB copied for the 20k-channel
+      live playlist). Fixed in 921c1ac: precompute the total length, allocate once with
+      String::with_capacity, push_str each part — same bytes (new unit test
+      join_strings_matches_the_reference_join_at_scale pins the new length arithmetic against the
+      old format!-accumulator form over 1000 values; the old code was correct-but-slow, so the
+      test guards the new algorithm and PROF supplies the speed evidence). Measured (instrumented,
+      80k): livetv phase 4,114 ms -> 15.7 ms (262x); repeat process_total 9,082 -> 3,869 ms;
+      remainder layout ~56% / find ~38% — per-item work the oracle also does. Clean binaries
+      (r9bench, no instrumentation): 80k first 19.1 s vs rust 135.7 s, repeat 5.8 s vs 9.6 s;
+      trees identical, repeat tree unchanged. 225k three passes (r9bench --triple, clean binaries,
+      86.7/84.5 MB fixtures): first 38.2 s vs rust 697.9 s, repeat 15.6 s vs 40.1 s, removal
+      518.3 s vs 1,237.6 s — ratios 0.05x / 0.39x / 0.42x, every pass inside the 2x target;
+      exit 0 everywhere; repeat tree unchanged; removal tree changed as expected; final trees
+      identical (sha256); peak RSS 289-309 MB vs 306-321 MB. Oracle timings reproduce the review's
+      (698/40/1238 s vs 654/41/1524 s). Box ticked.
 
 Accepted, do not change: the wording of low-level network errors (connection refused, DNS, timeouts),
 https links in redirects failing with the "only http://" error, and the order of parallel Emby calls.
 
 Finish: full suite uncached, then `python3 edge_diff.py` with every scenario except `big`; record both
 results here. Only then change the state line to DONE.
+
+Finish 2026-12-29: full suite uncached — `bazel test //... --nocache_test_results`: 15/15 targets
+PASSED (82 s); playlist has 16 tests now (added join_strings_matches_the_reference_join_at_scale),
+231 total. edge_diff (reviewer harness at review/, review/bin/rattle = current build sha256
+00b9cd50…, review/bin/rust untouched), every scenario except big — 14 OK (repeat, orphans,
+removefiles, limit, country, mediabase, keepold, cache, loop, readonly, chunksplit, dots, fuzz5,
+fuzz9); 16 DIFF, every one attributed: emby/embysub/fuzz0-4,6-8,10,11 = parallel-Emby call order
+(accepted, ":order"-only after normalising); embydead + http steps 13/14 = connection-refused/DNS
+wording (accepted); edge steps 0-2 = https-redirect "only http://" + timeout wording (accepted);
+edge step 3 = the R3 fix itself (port exits 2 on https EMBY_SERVER_URL as the item requires; the
+oracle predates the fix and proceeds); http step 6, http step 8, config step 16 = pre-existing
+divergences from the vendored HTTP engine (0367387) that the review did not flag and R1-R9 did not
+touch: redirect-limit wording (port "too many redirects" vs ureq "Too Many Redirects: reached max
+redirects (5)" — R6 matched the request count, which is what the item asked), chunktrunc (oracle
+processes the partial body and writes files; port rejects "chunked: truncated chunk data"), and the
+nourl parse-error wording. The DEBUG-line-count deltas (Found movie 32, series 16, Live TV 2,
+Playlist 2, Emby 37) are exactly edge step 3 + http step 8. Nothing unexplained; no diff caused by
+R9. The reviewer's own run reached `big` (the last scenario), so their harness saw these same
+diffs before the 3000 s timeout — R1-R9 are the flagged subset.
 
 ## Done (evidence)
 - Research + wiki: `wiki/crate-apis.md` (every crate's signatures), HISTORY.md (decisions).
